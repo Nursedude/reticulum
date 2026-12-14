@@ -168,6 +168,13 @@ class Reticulum:
     CLEAN_INTERVAL   = 15*60
     PERSIST_INTERVAL = 60*60*12
     GRACIOUS_PERSIST_INTERVAL = 60*5
+    # MeshForge fork (REL-1 SD writes): the gracious persist (a shared-instance
+    # client disconnecting) rewrites the WHOLE packet_hashlist, up to ~17 MB.
+    # On a busy transport node that was ~4.35 GB/day of SD writes. It now
+    # writes the hashlist at most once per this interval; the path/tunnel
+    # tables and identities still go every GRACIOUS_PERSIST_INTERVAL, and the
+    # 12 h periodic persist and shutdown always write it. Local state only.
+    GRACIOUS_HASHLIST_PERSIST_INTERVAL = 60*60
 
     router           = None
     config           = None
@@ -370,6 +377,7 @@ class Reticulum:
         self.is_standalone_instance = False
         self.jobs_thread = None
         self.last_data_persist = time.time()
+        self.last_hashlist_persist = time.time()
         self.last_cache_clean = 0
 
         if not os.path.isdir(Reticulum.storagepath):   os.makedirs(Reticulum.storagepath)
@@ -1293,16 +1301,23 @@ class Reticulum:
 
     def _should_persist_data(self, background=False):
         if time.time() > self.last_data_persist+Reticulum.GRACIOUS_PERSIST_INTERVAL:
-            def job(): self.__persist_data(background=background)
+            def job(): self.__persist_data(background=background, gracious=True)
             if background: threading.Thread(target=job, daemon=True).start()
             else:          job()
 
-    def __persist_data(self, background=False):
+    def __persist_data(self, background=False, gracious=False):
         if Reticulum.gracious_persist_lock.locked(): return
         with Reticulum.gracious_persist_lock:
-            RNS.Transport.persist_data(background=background)
+            now = time.time()
+            last = getattr(self, "last_hashlist_persist", 0)
+            # A stamp in the future (clock stepped back on an RTC-less box)
+            # counts as stale, so it can never starve the hashlist.
+            include_hashlist = (not gracious or last > now
+                                or now > last+Reticulum.GRACIOUS_HASHLIST_PERSIST_INTERVAL)
+            RNS.Transport.persist_data(background=background, include_hashlist=include_hashlist)
             RNS.Identity.persist_data(background=background)
-            self.last_data_persist = time.time()
+            self.last_data_persist = now
+            if include_hashlist: self.last_hashlist_persist = now
 
     def __clean_caches(self, background=False):
         RNS.log("Cleaning resource and packet caches...", RNS.LOG_EXTREME)

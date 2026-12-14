@@ -3450,10 +3450,14 @@ class Transport:
             gc.collect()
 
     @staticmethod
-    def persist_data(background=False):
+    def persist_data(background=False, include_hashlist=True):
+        # MeshForge fork: include_hashlist=False lets the gracious (client-
+        # disconnect) persist skip the whole-set packet_hashlist rewrite; see
+        # Reticulum.GRACIOUS_HASHLIST_PERSIST_INTERVAL. Default = upstream.
         if Transport.persist_lock.locked(): return
         with Transport.persist_lock:
-            Transport.save_packet_hashlist(background=background)
+            if include_hashlist:
+                Transport.save_packet_hashlist(background=background)
             Transport.save_path_table(background=background)
             Transport.save_tunnel_table(background=background)
             gc.collect()
