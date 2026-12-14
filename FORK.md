@@ -10,6 +10,8 @@ measurement and decision is in [`FORK_HISTORY.md`](FORK_HISTORY.md).
 - **Shipped:** `1.3.9+mf.0`, tag `e915dcf4` on branch `meshforge`, rolled to the MeshForge
   fleet 2026-10-27. Base is upstream `1.3.9`, taken from the PyPI sdist because upstream
   publishes off-GitHub.
+- **Next:** `1.3.9+mf.1` (packet-hashlist persist cadence, below), cut 2026-12-13, not yet
+  canaried or rolled.
 - **Branches:** `meshforge` is the shipped line. `pipe-arc-paused` holds a paused, unreleased
   PipeInterface arc (`mf.6`–`mf.10`) that no shipped tag after `mf.5` contains. `master` is
   upstream's `1.2.5` base.
@@ -49,6 +51,19 @@ at the source.
 | `mf.5` external interface panic | A plugin calling `RNS.panic()` while loading took down rnsd and every interface | During plugin load, `panic()` raises `ExternalInterfacePanic`; only that interface is refused; its detach is bounded by `RNS_DETACH_TIMEOUT` |
 | `mf.11` RPC name on teardown | A process that outlived its teardown kept `@rns/<instance>/rpc`, and the next host died with `EADDRINUSE` | `exit_handler()` releases the RPC listener too (`shutdown()` before `close()`) |
 | Upstream `1.3.9` | The rnsh "critical security update": an auth bypass allowing remote command execution in 1.3.8 | Adopted from the PyPI sdist; interop proven against stock 1.3.9, direct and over the public network |
+
+## Changes in `1.3.9+mf.1` — what / why / our solution
+
+| Change | What broke | Our solution |
+|---|---|---|
+| Packet-hashlist persist cadence | Every shared-instance client disconnect (at most every 5 min) rewrote the whole `packet_hashlist`, up to ~17 MB. Measured by strace on a busy transport node: 15.8 MB × 2 per 10 min ≈ 4.35 GB/day, about a third of its SD-card writes | The client-disconnect persist writes the hashlist at most hourly (`GRACIOUS_HASHLIST_PERSIST_INTERVAL`), stamped only on a real save; path/tunnel tables and identities still every 5 min. The 12 h job and shutdown always attempt it; shutdown waits at most `EXIT_PERSIST_LOCK_TIMEOUT` (5 s) for an in-flight persist instead of returning early |
+
+Trade-off: an unclean kill can lose up to ~1 h of duplicate-detection state (was ~5 min on a
+busy node); on a quiet node the hashlist can be ~13 h old. Local state only; no wire,
+crypto or receive-behaviour change. Test: `tests/meshforge_hashlist_gracious_persist.py`
+(20 tests, real saves into a temp dir included). Reviews: three non-author rounds run by
+executing the code; r1 and r2 found defects (folded), r3 clean. All 15 `meshforge_*` files
+rc=0; `tests.all` ran 36, OK (skipped=1).
 
 ## Adopting a new upstream release
 
