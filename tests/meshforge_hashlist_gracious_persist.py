@@ -14,6 +14,7 @@
 #
 # Builds the Reticulum object WITHOUT __init__ (no sockets, no config, no
 # singleton) and stubs every save, so nothing touches disk or a live rnsd.
+import os
 import threading
 import time
 import types
@@ -42,6 +43,10 @@ class MeshForgeHashlistGraciousPersistTest(unittest.TestCase):
             self.saved.append("hashlist")
             return self.hashlist_result
         p = mock.patch.object(RNS.Transport, "save_packet_hashlist", side_effect=hashlist)
+        p.start()
+        self.addCleanup(p.stop)
+        # set by Reticulum.__init__ in production; this object skips __init__
+        p = mock.patch.object(RNS.Reticulum, "_Reticulum__transport_enabled", True, create=True)
         p.start()
         self.addCleanup(p.stop)
 
@@ -122,11 +127,47 @@ class MeshForgeHashlistGraciousPersistTest(unittest.TestCase):
         p.start()
         self.addCleanup(p.stop)
 
-    def test_shutdown_writes_the_hashlist(self):
-        # r1 #3: drive the real shutdown caller, not persist_data()'s default
+    def test_shutdown_writes_all_three_tables(self):
+        # r1 #3 / r2 F3: drive the real shutdown caller, all three files
         self._owner()
         RNS.Transport.exit_handler()
-        self.assertIn("hashlist", self.saved)
+        for tag in ("hashlist", "path_table", "tunnel_table"):
+            self.assertIn(tag, self.saved)
+
+    def test_a_client_instance_saves_nothing_at_shutdown(self):
+        p = mock.patch.object(RNS.Transport, "owner",
+                              types.SimpleNamespace(is_connected_to_shared_instance=True),
+                              create=True)
+        p.start()
+        self.addCleanup(p.stop)
+        RNS.Transport.exit_handler()
+        self.assertEqual(self.saved, [])
+
+    def test_a_lock_refused_persist_reports_no_hashlist_write(self):
+        # r2 F3 p13: a refused persist must not be stamped as a write
+        RNS.Transport.persist_lock.acquire()
+        try:
+            self.assertIs(RNS.Transport.persist_data(include_hashlist=True), False)
+        finally:
+            RNS.Transport.persist_lock.release()
+        self.assertEqual(self.saved, [])
+
+    def test_shutdown_skips_a_file_a_wedged_persist_is_writing(self):
+        # r2 F1: lock missed + that file's saving_* flag set -> skip it, no
+        # second per-file wait; total wait stays at the lock timeout.
+        self._owner()
+        RNS.Transport.persist_lock.acquire()
+        self.addCleanup(RNS.Transport.persist_lock.release)
+        p = mock.patch.object(RNS.Transport, "saving_packet_hashlist", True, create=True)
+        p.start()
+        self.addCleanup(p.stop)
+        t0 = time.monotonic()
+        with mock.patch.object(RNS.Transport, "EXIT_PERSIST_LOCK_TIMEOUT", 0.3):
+            RNS.Transport.exit_handler()
+        self.assertLess(time.monotonic() - t0, 1.5)
+        self.assertNotIn("hashlist", self.saved)
+        self.assertIn("path_table", self.saved)
+        self.assertIn("tunnel_table", self.saved)
 
     def test_shutdown_during_an_in_flight_persist_still_writes_the_hashlist(self):
         # r1 #1: a gracious persist that skipped the hashlist holds
@@ -156,6 +197,78 @@ class MeshForgeHashlistGraciousPersistTest(unittest.TestCase):
         with mock.patch.object(RNS.Transport, "EXIT_PERSIST_LOCK_TIMEOUT", 0.2):
             RNS.Transport.exit_handler()
         self.assertIn("hashlist", self.saved)
+
+
+class MeshForgeHashlistRealSaveTest(unittest.TestCase):
+    """r2 F2: the REAL save_packet_hashlist + persist_data, into a temp dir.
+    The stubbed class above cannot see the return-value seam; this one can."""
+
+    def setUp(self):
+        import tempfile, shutil
+        self.dir = tempfile.mkdtemp(prefix="mf-hashlist-real-")
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        for owner, attr, val in (
+                (RNS.Reticulum, "storagepath", self.dir),
+                (RNS.Reticulum, "_Reticulum__transport_enabled", True),
+                (RNS.Transport, "owner", types.SimpleNamespace(is_connected_to_shared_instance=False)),
+                (RNS.Transport, "packet_hashlist", {bytes([i]) * 32 for i in range(50)}),
+                (RNS.Transport, "saving_packet_hashlist", False)):
+            p = mock.patch.object(owner, attr, val, create=True)
+            p.start()
+            self.addCleanup(p.stop)
+        self.counts = {"path": 0, "tunnel": 0, "identity": 0}
+        for owner, attr, key in ((RNS.Transport, "save_path_table", "path"),
+                                 (RNS.Transport, "save_tunnel_table", "tunnel"),
+                                 (RNS.Identity, "persist_data", "identity")):
+            p = mock.patch.object(owner, attr,
+                                  side_effect=lambda *a, _k=key, **k: self.counts.__setitem__(_k, self.counts[_k] + 1))
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_real_save_returns_true_and_writes_the_file(self):
+        self.assertIs(RNS.Transport.save_packet_hashlist(), True)
+        self.assertGreater(os.path.getsize(os.path.join(self.dir, "packet_hashlist")), 0)
+
+    def test_real_save_into_an_unwritable_place_returns_false(self):
+        with mock.patch.object(RNS.Reticulum, "storagepath", os.path.join(self.dir, "no", "such")):
+            self.assertIs(RNS.Transport.save_packet_hashlist(), False)
+
+    def test_real_save_on_a_client_returns_none(self):
+        with mock.patch.object(RNS.Transport, "owner",
+                               types.SimpleNamespace(is_connected_to_shared_instance=True)):
+            self.assertIsNone(RNS.Transport.save_packet_hashlist())
+
+    def test_non_transport_skip_still_clears_the_in_memory_set(self):
+        # r2 F4: receive behaviour identical to upstream on a non-transport host
+        with mock.patch.object(RNS.Reticulum, "_Reticulum__transport_enabled", False):
+            RNS.Transport.persist_data(include_hashlist=False)
+        self.assertEqual(len(RNS.Transport.packet_hashlist), 0)
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "packet_hashlist")))
+
+    def test_thirteen_hours_of_disconnects_write_the_hashlist_hourly(self):
+        # END state over simulated time with the real save: a client
+        # disconnect every 5 min for 13 h -> path table every time, hashlist
+        # about once an hour (r2 measured 13 vs the 145 of a broken seam).
+        writes = []
+        real = RNS.Transport.save_packet_hashlist
+
+        def counting(*a, **k):
+            r = real(*a, **k)
+            writes.append(r)
+            return r
+        clock = [1_800_000_000.0]
+        r = object.__new__(RNS.Reticulum)
+        r.last_data_persist = clock[0]
+        r.last_hashlist_persist = clock[0]
+        with mock.patch.object(RNS.Transport, "save_packet_hashlist", side_effect=counting), \
+             mock.patch("time.time", lambda: clock[0]):
+            for _ in range(156):
+                clock[0] += 5 * 60 + 1
+                r._should_persist_data(background=False)
+        self.assertEqual(self.counts["path"], 156)
+        self.assertTrue(all(w is True for w in writes), writes)
+        self.assertGreaterEqual(len(writes), 12)
+        self.assertLessEqual(len(writes), 14)
 
 
 if __name__ == "__main__":

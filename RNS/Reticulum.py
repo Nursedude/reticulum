@@ -1318,10 +1318,11 @@ class Reticulum:
                                 or now > last+Reticulum.GRACIOUS_HASHLIST_PERSIST_INTERVAL)
             wrote = RNS.Transport.persist_data(background=background, include_hashlist=include_hashlist)
             RNS.Identity.persist_data(background=background)
-            self.last_data_persist = now
+            done = time.time()                  # upstream stamps after the persist
+            self.last_data_persist = done
             # Stamp only a hashlist that was really written: a skipped, failed
             # or lock-refused save retries at the next gracious persist (5 min).
-            if wrote is True: self.last_hashlist_persist = now
+            if wrote is True: self.last_hashlist_persist = done
 
     def __clean_caches(self, background=False):
         RNS.log("Cleaning resource and packet caches...", RNS.LOG_EXTREME)

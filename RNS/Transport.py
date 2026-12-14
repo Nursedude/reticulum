@@ -3463,13 +3463,20 @@ class Transport:
             hashlist_saved = False
             if include_hashlist:
                 hashlist_saved = Transport.save_packet_hashlist(background=background) is True
+            elif not RNS.Reticulum.transport_enabled():
+                # save_packet_hashlist clears the in-memory set as a side
+                # effect on a non-transport instance; keep that receive
+                # behaviour identical to upstream when the write is skipped.
+                Transport.packet_hashlist = set()
             Transport.save_path_table(background=background)
             Transport.save_tunnel_table(background=background)
             gc.collect()
             return hashlist_saved
 
-    # MeshForge fork: how long shutdown waits for an in-flight persist before
-    # saving anyway. Bounded well under rnsd's 15 s systemd stop cap.
+    # MeshForge fork: how long shutdown waits for an in-flight persist. If the
+    # lock is still held after that, shutdown saves only the files nobody is
+    # writing (saving_* flag clear), so it never adds a second 5 s wait per
+    # file: total persist wait at exit <= this, under rnsd's 15 s stop cap.
     EXIT_PERSIST_LOCK_TIMEOUT = 5
 
     @staticmethod
@@ -3486,13 +3493,18 @@ class Transport:
             # MeshForge fork: never the try-lock return of persist_data(). A
             # gracious persist that skipped the hashlist may hold the lock;
             # upstream's early return then lost the hashlist at shutdown.
-            # Wait (bounded) for it, then write everything regardless; each
-            # save has its own in-progress guard.
+            # Wait (bounded) for it. Lock got: save all three. Lock missed: the
+            # holder is wedged; skip any file it is writing right now (its own
+            # saving_* flag set) instead of waiting another 5 s per file.
             got = Transport.persist_lock.acquire(timeout=Transport.EXIT_PERSIST_LOCK_TIMEOUT)
             try:
-                Transport.save_packet_hashlist()
-                Transport.save_path_table()
-                Transport.save_tunnel_table()
+                for flag, save in (("saving_packet_hashlist", Transport.save_packet_hashlist),
+                                   ("saving_path_table", Transport.save_path_table),
+                                   ("saving_tunnel_table", Transport.save_tunnel_table)):
+                    if got or not getattr(Transport, flag, False):
+                        save()
+                    else:
+                        RNS.log(f"Shutdown skipped {flag[7:]}: an in-flight persist still holds it", RNS.LOG_WARNING)
             finally:
                 if got: Transport.persist_lock.release()
 
