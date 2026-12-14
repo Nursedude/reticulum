@@ -3273,6 +3273,7 @@ class Transport:
                         RNS.log("Could not save packet hashlist to storage, waiting for previous save operation timed out.", RNS.LOG_ERROR)
                         return False
 
+            saved = False
             try:
                 Transport.saving_packet_hashlist = True
                 save_start = time.time()
@@ -3284,6 +3285,7 @@ class Transport:
                 file = open(packet_hashlist_path, "wb")
                 file.write(umsgpack.packb(list(Transport.packet_hashlist.copy())))
                 file.close()
+                saved = True        # MeshForge fork: callers stamp only a real save
 
                 save_time = time.time() - save_start
                 if save_time < 1: time_str = str(round(save_time*1000,2))+"ms"
@@ -3295,6 +3297,7 @@ class Transport:
 
             Transport.saving_packet_hashlist = False
             gc.collect()
+            return saved
 
 
     @staticmethod
@@ -3454,13 +3457,20 @@ class Transport:
         # MeshForge fork: include_hashlist=False lets the gracious (client-
         # disconnect) persist skip the whole-set packet_hashlist rewrite; see
         # Reticulum.GRACIOUS_HASHLIST_PERSIST_INTERVAL. Default = upstream.
-        if Transport.persist_lock.locked(): return
+        # Returns True only when the packet hashlist was really written.
+        if Transport.persist_lock.locked(): return False
         with Transport.persist_lock:
+            hashlist_saved = False
             if include_hashlist:
-                Transport.save_packet_hashlist(background=background)
+                hashlist_saved = Transport.save_packet_hashlist(background=background) is True
             Transport.save_path_table(background=background)
             Transport.save_tunnel_table(background=background)
             gc.collect()
+            return hashlist_saved
+
+    # MeshForge fork: how long shutdown waits for an in-flight persist before
+    # saving anyway. Bounded well under rnsd's 15 s systemd stop cap.
+    EXIT_PERSIST_LOCK_TIMEOUT = 5
 
     @staticmethod
     def void_queues():
@@ -3473,7 +3483,18 @@ class Transport:
         Transport._should_run = False
         Transport.void_queues()
         if not Transport.owner.is_connected_to_shared_instance:
-            Transport.persist_data()
+            # MeshForge fork: never the try-lock return of persist_data(). A
+            # gracious persist that skipped the hashlist may hold the lock;
+            # upstream's early return then lost the hashlist at shutdown.
+            # Wait (bounded) for it, then write everything regardless; each
+            # save has its own in-progress guard.
+            got = Transport.persist_lock.acquire(timeout=Transport.EXIT_PERSIST_LOCK_TIMEOUT)
+            try:
+                Transport.save_packet_hashlist()
+                Transport.save_path_table()
+                Transport.save_tunnel_table()
+            finally:
+                if got: Transport.persist_lock.release()
 
     @staticmethod
     def blackhole_identity(identity_hash, until=None, reason=None):

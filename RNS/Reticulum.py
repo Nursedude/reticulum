@@ -1310,14 +1310,18 @@ class Reticulum:
         with Reticulum.gracious_persist_lock:
             now = time.time()
             last = getattr(self, "last_hashlist_persist", 0)
-            # A stamp in the future (clock stepped back on an RTC-less box)
-            # counts as stale, so it can never starve the hashlist.
+            # A future stamp (clock stepped back) counts as stale here. Note the
+            # upstream last_data_persist gates (_should_persist_data and the
+            # 12 h job) still hold EVERY persist after a backward step until
+            # the clock catches up; that predates this fork change.
             include_hashlist = (not gracious or last > now
                                 or now > last+Reticulum.GRACIOUS_HASHLIST_PERSIST_INTERVAL)
-            RNS.Transport.persist_data(background=background, include_hashlist=include_hashlist)
+            wrote = RNS.Transport.persist_data(background=background, include_hashlist=include_hashlist)
             RNS.Identity.persist_data(background=background)
             self.last_data_persist = now
-            if include_hashlist: self.last_hashlist_persist = now
+            # Stamp only a hashlist that was really written: a skipped, failed
+            # or lock-refused save retries at the next gracious persist (5 min).
+            if wrote is True: self.last_hashlist_persist = now
 
     def __clean_caches(self, background=False):
         RNS.log("Cleaning resource and packet caches...", RNS.LOG_EXTREME)
