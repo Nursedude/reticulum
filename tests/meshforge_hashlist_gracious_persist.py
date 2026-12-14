@@ -265,10 +265,18 @@ class MeshForgeHashlistRealSaveTest(unittest.TestCase):
             for _ in range(156):
                 clock[0] += 5 * 60 + 1
                 r._should_persist_data(background=False)
+                # r3 N6 p19: a second disconnect at the same instant is gated
+                r._should_persist_data(background=False)
         self.assertEqual(self.counts["path"], 156)
         self.assertTrue(all(w is True for w in writes), writes)
         self.assertGreaterEqual(len(writes), 12)
         self.assertLessEqual(len(writes), 14)
+        # r3 N1: a TRANSPORT node keeps its in-memory dedup set through skips
+        self.assertEqual(len(RNS.Transport.packet_hashlist), 50)
+
+    def test_exit_budget_stays_under_the_stop_cap(self):
+        # r3 N6 p21: rnsd's systemd stop cap is 15 s (TimeoutStopUSec, moc/moc3)
+        self.assertLessEqual(RNS.Transport.EXIT_PERSIST_LOCK_TIMEOUT, 5)
 
 
 if __name__ == "__main__":
