@@ -8,12 +8,12 @@ import shlex
 import threading
 import time
 import random
+from collections import deque
 from unittest import skipIf
 import RNS
 import os
 from tests.channel import MessageTest
 from RNS.Channel import MessageBase
-from RNS.Buffer import StreamDataMessage
 from RNS.Interfaces.LocalInterface import LocalClientInterface
 from math import ceil
 
@@ -27,8 +27,12 @@ fixed_keys = [
     ("08bb35f92b06a0832991165a0d9b4fd91af7b7765ce4572aa6222070b11b767092b61b0fd18b3a59cae6deb9db6d4bfb1c7fcfe076cfd66eea7ddd5f877543b9", "d13712efc45ef87674fb5ac26c37c912"),
 ]
 
-BUFFER_TEST_TARGET = 32000
+BUFFER_TEST_TARGET = 256000
+BUFFER_TEST_TARGET_SLOW = 1800
+SLOW_TEST_MARKER = b"@SLOW_TEST_MARKER"
+PACKET_CB_MARKER = b"@PACKET_CB_ECHO"
 LINK_UP_WAIT = 0.050
+LINK_TIMEOUT = 1.000
 
 def targets_job(caller):
     cmd = "python -c \"from tests.link import targets; targets()\""
@@ -59,6 +63,12 @@ def close_rns():
     global c_rns
     if c_rns != None:
         c_rns.m_proc.kill()
+
+def await_link(link, timeout):
+    deadline = time.time()+timeout
+    time.sleep(LINK_UP_WAIT)
+    while link.status < RNS.Link.ACTIVE and time.time() < deadline:
+        time.sleep(LINK_UP_WAIT)
 
 class TestLink(unittest.TestCase):
     def setUp(self):
@@ -114,7 +124,7 @@ class TestLink(unittest.TestCase):
         
         print("Testing default mode link establishment...")
         l1 = RNS.Link(dest)
-        time.sleep(LINK_UP_WAIT)
+        await_link(l1, LINK_TIMEOUT)
         self.assertEqual(l1.status, RNS.Link.ACTIVE)
 
         l1.teardown()
@@ -129,7 +139,7 @@ class TestLink(unittest.TestCase):
         
         print("Testing AES_256_CBC mode link establishment...")
         l3 = RNS.Link(dest, mode=RNS.Link.MODE_AES256_CBC)
-        time.sleep(LINK_UP_WAIT)
+        await_link(l3, LINK_TIMEOUT)
         self.assertEqual(l3.status, RNS.Link.ACTIVE)
         self.assertEqual(l3.mode, RNS.Link.MODE_AES256_CBC)
         self.assertEqual(len(l3.derived_key), 64)
@@ -156,7 +166,7 @@ class TestLink(unittest.TestCase):
         self.assertEqual(dest.hash, bytes.fromhex("fb48da0e82e6e01ba0c014513f74540d"))
         
         l1 = RNS.Link(dest)
-        time.sleep(LINK_UP_WAIT)
+        await_link(l1, LINK_TIMEOUT)
         self.assertEqual(l1.status, RNS.Link.ACTIVE)
 
         b = 0
@@ -229,7 +239,7 @@ class TestLink(unittest.TestCase):
         self.assertEqual(dest.hash, bytes.fromhex("fb48da0e82e6e01ba0c014513f74540d"))
         
         l1 = RNS.Link(dest, mode=RNS.Link.MODE_AES256_CBC)
-        time.sleep(LINK_UP_WAIT)
+        await_link(l1, LINK_TIMEOUT)
         self.assertEqual(l1.status, RNS.Link.ACTIVE)
 
         b = 0
@@ -302,7 +312,7 @@ class TestLink(unittest.TestCase):
         self.assertEqual(dest.hash, bytes.fromhex("fb48da0e82e6e01ba0c014513f74540d"))
         
         l1 = RNS.Link(dest)
-        time.sleep(LINK_UP_WAIT)
+        await_link(l1, LINK_TIMEOUT)
         self.assertEqual(l1.status, RNS.Link.ACTIVE)
 
         resource_timeout = 120
@@ -366,7 +376,7 @@ class TestLink(unittest.TestCase):
         self.assertEqual(dest.hash, bytes.fromhex("fb48da0e82e6e01ba0c014513f74540d"))
         
         l1 = RNS.Link(dest)
-        time.sleep(LINK_UP_WAIT)
+        await_link(l1, LINK_TIMEOUT)
         self.assertEqual(l1.status, RNS.Link.ACTIVE)
 
         resource_timeout = 120
@@ -422,7 +432,7 @@ class TestLink(unittest.TestCase):
         self.assertEqual(dest.hash, bytes.fromhex("fb48da0e82e6e01ba0c014513f74540d"))
         
         l1 = RNS.Link(dest)
-        time.sleep(LINK_UP_WAIT)
+        await_link(l1, LINK_TIMEOUT)
         self.assertEqual(l1.status, RNS.Link.ACTIVE)
 
         resource_timeout = 120
@@ -481,7 +491,7 @@ class TestLink(unittest.TestCase):
         self.assertEqual(dest.hash, bytes.fromhex("fb48da0e82e6e01ba0c014513f74540d"))
         
         l1 = RNS.Link(dest)
-        time.sleep(LINK_UP_WAIT)
+        await_link(l1, LINK_TIMEOUT)
         self.assertEqual(l1.status, RNS.Link.ACTIVE)
 
         resource_timeout = 120
@@ -543,7 +553,7 @@ class TestLink(unittest.TestCase):
         self.assertEqual(dest.hash, bytes.fromhex("fb48da0e82e6e01ba0c014513f74540d"))
         
         l1 = RNS.Link(dest)
-        time.sleep(LINK_UP_WAIT)
+        await_link(l1, LINK_TIMEOUT)
         self.assertEqual(l1.status, RNS.Link.ACTIVE)
 
         resource_timeout = 120
@@ -598,7 +608,7 @@ class TestLink(unittest.TestCase):
         self.assertEqual(dest.hash, bytes.fromhex("fb48da0e82e6e01ba0c014513f74540d"))
 
         l1 = RNS.Link(dest)
-        time.sleep(1)
+        await_link(l1, LINK_TIMEOUT)
         self.assertEqual(l1.status, RNS.Link.ACTIVE)
 
         received = []
@@ -650,7 +660,7 @@ class TestLink(unittest.TestCase):
         self.assertEqual(dest.hash, bytes.fromhex("fb48da0e82e6e01ba0c014513f74540d"))
 
         l1 = RNS.Link(dest)
-        time.sleep(LINK_UP_WAIT)
+        await_link(l1, LINK_TIMEOUT)
         self.assertEqual(l1.status, RNS.Link.ACTIVE)
         buffer = None
 
@@ -734,23 +744,16 @@ class TestLink(unittest.TestCase):
             #                              1000))
 
             if local_interface.bitrate < 1000:
-                target_bytes = 3000
+                target_bytes = BUFFER_TEST_TARGET_SLOW-len(SLOW_TEST_MARKER)
+                message = SLOW_TEST_MARKER
             else:
                 target_bytes = BUFFER_TEST_TARGET
+                message = b""
             
             random.seed(154889)
-            message = random.randbytes(target_bytes)
+            message += random.randbytes(target_bytes)
             buffer_read_target = len(message)
-            
-            # the return message will have an appendage string " back at you"
-            # for every StreamDataMessage that arrives. To verify, we need
-            # to insert that string every MAX_DATA_LEN and also at the end.
-            expected_rx_message = b""
-            for i in range(0, len(message)):
-                if i > 0 and (i % StreamDataMessage.MAX_DATA_LEN) == 0:
-                    expected_rx_message += " back at you".encode("utf-8")
-                expected_rx_message += bytes([message[i]])
-            expected_rx_message += " back at you".encode("utf-8")
+            expected_rx_message = message + " back at you".encode("utf-8")
 
             # since the segments will be received at max length for a
             # StreamDataMessage, the appended text will end up in a
@@ -760,7 +763,7 @@ class TestLink(unittest.TestCase):
             buffer.write(message)
             buffer.flush()
 
-            timeout = time.time() + 4
+            timeout = time.time() + 2.5
             while not time.time() > timeout:
                 time.sleep(1)
                 print(f"Received {len(received)} chunks so far")
@@ -792,6 +795,277 @@ class TestLink(unittest.TestCase):
     @skipIf(os.getenv('RUN_SLOW_TESTS') == None, "Not running slow tests")
     def test_13_buffer_round_trip_big_slow(self):
         self.test_12_buffer_round_trip_big(local_bitrate=410)
+
+    # Generated with lc/qwen3.8_flash_next_iq4_xs
+    # Reviewed and approved by Mark Qvist
+    @skipIf(os.getenv('SKIP_NORMAL_TESTS') != None, "Skipping")
+    def test_14_packet_callback(self):
+        init_rns(self)
+        print("")
+        print("Link packet callback test")
+
+        # TODO: Load this from public bytes only
+        id1 = RNS.Identity.from_bytes(bytes.fromhex(fixed_keys[0][0]))
+        self.assertEqual(id1.hash, bytes.fromhex(fixed_keys[0][1]))
+
+        RNS.Transport.request_path(bytes.fromhex("fb48da0e82e6e01ba0c014513f74540d"))
+        time.sleep(0.2)
+
+        dest = RNS.Destination(id1, RNS.Destination.OUT, RNS.Destination.SINGLE, APP_NAME, "link", "establish")
+        self.assertEqual(dest.hash, bytes.fromhex("fb48da0e82e6e01ba0c014513f74540d"))
+
+        l1 = RNS.Link(dest)
+        await_link(l1, LINK_TIMEOUT)
+        self.assertEqual(l1.status, RNS.Link.ACTIVE)
+
+        # The callback handler thread is spawned lazily on the first
+        # packet, and must not exist on a fresh link.
+        self.assertIsNone(l1.callback_thread)
+        self.assertEqual(l1.inbound_dropped, 0)
+
+        delivered = []
+        delivered_lock = threading.Lock()
+        blocked_hook = threading.Event()
+        release_block = threading.Event()
+        special = {"block_on": None, "raise_on": None}
+
+        # Records invocations as (sequence, thread_id) tuples. All
+        # assertions are made on the main thread, since exceptions
+        # raised on the callback handler thread are contained there.
+        def handle_packet(plaintext, packet):
+            sequence = None
+            if plaintext[:len(PACKET_CB_MARKER)] == PACKET_CB_MARKER and len(plaintext) == len(PACKET_CB_MARKER)+4:
+                sequence = int.from_bytes(plaintext[len(PACKET_CB_MARKER):], "big")
+            with delivered_lock:
+                delivered.append((sequence, threading.get_ident()))
+            if special["block_on"] == sequence:
+                blocked_hook.set()
+                release_block.wait(30)
+            if special["raise_on"] == sequence:
+                raise RuntimeError("Test-induced packet callback exception")
+
+        sent = {"n": 0}
+        def send_echo_packet():
+            sequence = sent["n"]
+            sent["n"] += 1
+            RNS.Packet(l1, PACKET_CB_MARKER+sequence.to_bytes(4, "big")).send()
+            return sequence
+
+        def await_delivered(count, timeout=15):
+            deadline = time.time()+timeout
+            c = 0
+            while c < count and time.time() < deadline:
+                time.sleep(0.02)
+                with delivered_lock:
+                    c = len(delivered)
+            return c
+
+        def delivered_snapshot():
+            with delivered_lock:
+                return list(delivered)
+
+        l1.set_packet_callback(handle_packet)
+
+        print("Testing in-order delivery on a single handler thread...")
+        num_packets = 64
+        for i in range(num_packets):
+            send_echo_packet()
+            time.sleep(0.004)
+
+        self.assertEqual(await_delivered(num_packets), num_packets)
+        snapshot = delivered_snapshot()
+        sequences = [s for s, _ in snapshot]
+        thread_ids = {t for _, t in snapshot}
+        self.assertEqual(sequences, list(range(num_packets)))
+        self.assertEqual(len(thread_ids), 1, "Packet callbacks ran on more than one thread")
+
+        handler_thread = l1.callback_thread
+        self.assertIsNotNone(handler_thread)
+        self.assertTrue(handler_thread.is_alive())
+        self.assertTrue(handler_thread.daemon)
+        self.assertEqual(handler_thread.ident, next(iter(thread_ids)))
+        self.assertNotEqual(threading.get_ident(), next(iter(thread_ids)), "Packet callback ran on the main thread")
+        self.assertEqual(l1.inbound_dropped, 0)
+        print("Handler thread stable and delivery in order. OK!")
+
+        print("Testing callback exception resilience...")
+        special["raise_on"] = sent["n"]
+        for i in range(3):
+            send_echo_packet()
+            time.sleep(0.004)
+
+        self.assertEqual(await_delivered(num_packets+3), num_packets+3)
+        snapshot = delivered_snapshot()
+        sequences = [s for s, _ in snapshot]
+        thread_ids = {t for _, t in snapshot}
+        self.assertEqual(sequences, list(range(num_packets+3)))
+        self.assertEqual(len(thread_ids), 1, "Callback exception spawned a new handler thread")
+        self.assertEqual(handler_thread.ident, next(iter(thread_ids)))
+        self.assertTrue(handler_thread.is_alive(), "Handler thread died on callback exception")
+        self.assertEqual(l1.inbound_dropped, 0)
+        print("Handler survived callback exception and continued delivery. OK!")
+
+        print("Testing link operation with a blocked packet callback...")
+        special["block_on"] = sent["n"]
+        send_echo_packet()
+        self.assertTrue(blocked_hook.wait(15), "Packet callback did not run")
+
+        num_blocked = 25
+        block_receipts = []
+        for i in range(num_blocked):
+            block_receipts.append(RNS.Packet(l1, PACKET_CB_MARKER+sent["n"].to_bytes(4, "big")).send())
+            sent["n"] += 1
+            time.sleep(0.01)
+
+        # Even with the external callback blocked indefinitely, the link
+        # itself must remain fully operational, since the packet handler
+        # never waits for external callback completion.
+        resource_timeout = 60
+        resource_size = 128
+        data = os.urandom(resource_size)
+        print("Sending "+self.size_str(resource_size)+" resource while callback is blocked...")
+        resource = RNS.Resource(data, l1, timeout=resource_timeout)
+        start = time.time()
+        while resource.status < RNS.Resource.COMPLETE and time.time() < start+resource_timeout:
+            time.sleep(0.01)
+        self.assertEqual(resource.status, RNS.Resource.COMPLETE)
+
+        # All packets sent while blocked must have been accepted into
+        # the pending queue rather than dropped or blocked on.
+        with l1.callback_condition:
+            pending = len(l1.pending_packets)
+        self.assertGreater(pending, 1)
+        self.assertEqual(l1.inbound_dropped, 0)
+
+        print("Releasing blocked callback...")
+        release_block.set()
+        total = num_packets+3+1+num_blocked
+        self.assertEqual(await_delivered(total), total)
+        snapshot = delivered_snapshot()
+        sequences = [s for s, _ in snapshot]
+        thread_ids = {t for _, t in snapshot}
+        self.assertEqual(sequences, list(range(total)))
+        self.assertEqual(len(thread_ids), 1)
+        self.assertEqual(handler_thread.ident, next(iter(thread_ids)))
+        self.assertTrue(handler_thread.is_alive())
+        self.assertEqual(l1.inbound_dropped, 0)
+        with l1.callback_condition:
+            self.assertEqual(len(l1.pending_packets), 0)
+        print("Full in-order delivery after unblocked callback. OK!")
+
+        l1.teardown()
+        time.sleep(LINK_UP_WAIT)
+        self.assertEqual(l1.status, RNS.Link.CLOSED)
+
+    # Generated with lc/qwen3.8_flash_next_iq4_xs
+    # Reviewed and approved by Mark Qvist
+    @skipIf(os.getenv('SKIP_NORMAL_TESTS') != None, "Skipping")
+    def test_15_packet_callback_overflow(self):
+        init_rns(self)
+        print("")
+        print("Link packet callback overflow test")
+
+        # TODO: Load this from public bytes only
+        id1 = RNS.Identity.from_bytes(bytes.fromhex(fixed_keys[0][0]))
+        self.assertEqual(id1.hash, bytes.fromhex(fixed_keys[0][1]))
+
+        RNS.Transport.request_path(bytes.fromhex("fb48da0e82e6e01ba0c014513f74540d"))
+        time.sleep(0.2)
+
+        dest = RNS.Destination(id1, RNS.Destination.OUT, RNS.Destination.SINGLE, APP_NAME, "link", "establish")
+        self.assertEqual(dest.hash, bytes.fromhex("fb48da0e82e6e01ba0c014513f74540d"))
+
+        l1 = RNS.Link(dest)
+        await_link(l1, LINK_TIMEOUT)
+        self.assertEqual(l1.status, RNS.Link.ACTIVE)
+
+        # The real pending limit (Link.PACKET_MAX_PENDING) is too high to
+        # reach through the local test interfaces in reasonable time, so
+        # shrink the pending queue to exercise the drop policy and its
+        # accounting with a modest number of packets. Must be done before
+        # any callback is set, while no handler thread exists.
+        overflow_max = 8
+        l1.pending_packets = deque(maxlen=overflow_max)
+        self.assertEqual(l1.pending_packets.maxlen, overflow_max)
+
+        delivered = []
+        delivered_lock = threading.Lock()
+        first_hook = threading.Event()
+        release_block = threading.Event()
+        state = {"first": False}
+
+        # First invocation blocks the handler, so inbound packets arrive
+        # faster than the callback consumes them and the queue overflows.
+        def handle_packet(plaintext, packet):
+            sequence = int.from_bytes(plaintext[len(PACKET_CB_MARKER):], "big")
+            with delivered_lock:
+                delivered.append(sequence)
+            if not state["first"]:
+                state["first"] = True
+                first_hook.set()
+                release_block.wait(30)
+
+        l1.set_packet_callback(handle_packet)
+
+        total_packets = 40
+        print("Flooding "+str(total_packets)+" echo packets while callback is blocked...")
+        for i in range(total_packets):
+            RNS.Packet(l1, PACKET_CB_MARKER+i.to_bytes(4, "big")).send()
+
+        self.assertTrue(first_hook.wait(15), "Packet callback did not run")
+        time.sleep(0.75)
+
+        dropped_during_block = l1.inbound_dropped
+        self.assertGreater(dropped_during_block, 0, "No packets dropped on overflowing queue")
+
+        print("Releasing blocked callback, checking drop accounting...")
+        release_block.set()
+        deadline = time.time()+15
+        while time.time() < deadline:
+            with delivered_lock:
+                count = len(delivered)
+            with l1.callback_condition:
+                pending = len(l1.pending_packets)
+            if count+l1.inbound_dropped >= total_packets and pending == 0:
+                break
+            time.sleep(0.02)
+
+        with delivered_lock:
+            sequences = list(delivered)
+        print("Delivered "+str(len(sequences))+" of "+str(total_packets)+", dropped "+str(l1.inbound_dropped))
+
+        # Every packet was either delivered or accounted for as dropped
+        self.assertEqual(len(sequences)+l1.inbound_dropped, total_packets)
+        # Delivery remained strictly in order of arrival
+        self.assertEqual(sequences, sorted(sequences))
+        self.assertEqual(len(set(sequences)), len(sequences))
+        # Drop-oldest policy: the newest packet is never dropped
+        self.assertEqual(sequences[-1], total_packets-1)
+        # The queue actually dropped packets
+        self.assertLess(len(sequences), total_packets)
+
+        # Link and callback machinery remain healthy after overflow
+        with delivered_lock:
+            baseline = len(delivered)
+        RNS.Packet(l1, PACKET_CB_MARKER+total_packets.to_bytes(4, "big")).send()
+        deadline = time.time()+15
+        found = False
+        while time.time() < deadline:
+            with delivered_lock:
+                if len(delivered) > baseline:
+                    found = delivered[-1] == total_packets
+            if found: break
+            time.sleep(0.02)
+        self.assertTrue(found, "No packet callback delivery after queue overflow")
+        with delivered_lock:
+            all_sequences = list(delivered)
+        self.assertEqual(all_sequences, sorted(all_sequences))
+        self.assertEqual(len(set(all_sequences)), len(all_sequences))
+        self.assertEqual(all_sequences[-1], total_packets)
+
+        l1.teardown()
+        time.sleep(LINK_UP_WAIT)
+        self.assertEqual(l1.status, RNS.Link.CLOSED)
 
     def size_str(self, num, suffix='B'):
         units = ['','K','M','G','T','P','E','Z']
@@ -860,32 +1134,42 @@ def targets(yp=False):
         channel.register_message_type(MessageTest)
         channel.add_message_handler(handle_message)
 
+        # Echo plain data packets prefixed with PACKET_CB_MARKER back to
+        # the sender verbatim, for testing link packet callback handling.
+        def echo_packet(plaintext, packet):
+            if plaintext[:len(PACKET_CB_MARKER)] == PACKET_CB_MARKER:
+                RNS.Packet(link, plaintext).send()
+        link.set_packet_callback(echo_packet)
+
         buffer = None
 
         response_data = []
         def handle_buffer(ready_bytes: int):
-            global buffer_read_len, BUFFER_TEST_TARGET
+            global buffer_read_len, BUFFER_TEST_TARGET, BUFFER_TEST_TARGET_SLOW
             data = buffer.read(ready_bytes)
             buffer_read_len += len(data)
             response_data.append(data)
 
+            if SLOW_TEST_MARKER in data:
+                BUFFER_TEST_TARGET = BUFFER_TEST_TARGET_SLOW
+
             if data == "Hi there".encode("utf-8"):
                 RNS.log("Sending response")
-                for data in response_data:
-                    buffer.write(data + " back at you".encode("utf-8"))
-                    buffer.flush()
-                    buffer_read_len = 0
+                buffer.write(b"".join(response_data) + " back at you".encode("utf-8"))
+                buffer.flush()
+                response_data.clear()
+                buffer_read_len = 0
 
             if buffer_read_len == BUFFER_TEST_TARGET:
                 RNS.log("Sending response")
-                for data in response_data:
-                    buffer.write(data + " back at you".encode("utf-8"))
-                    buffer.flush()
-                    buffer_read_len = 0
+                buffer.write(b"".join(response_data) + " back at you".encode("utf-8"))
+                buffer.flush()
+                response_data.clear()
+                buffer_read_len = 0
 
         buffer = RNS.Buffer.create_bidirectional_buffer(0, 0, channel, handle_buffer)
 
-    m_rns = RNS.Reticulum("./tests/rnsconfig", logdest=RNS.LOG_FILE, loglevel=RNS.LOG_EXTREME)
+    m_rns = RNS.Reticulum("./tests/rnsconfig", logdest=RNS.LOG_FILE)
     id1 = RNS.Identity.from_bytes(bytes.fromhex(fixed_keys[0][0]))
     d1 = RNS.Destination(id1, RNS.Destination.IN, RNS.Destination.SINGLE, APP_NAME, "link", "establish")
     d1.set_proof_strategy(RNS.Destination.PROVE_ALL)
