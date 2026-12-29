@@ -144,7 +144,9 @@ def log(msg, level=3, _override_destination = False, pt=False):
 
                 except Exception as e:
                     _always_override_destination = True
-                    _log_fallback = "Exception occurred while writing log message to log file: "+str(e)
+                    log("Exception occurred while writing log message to log file: "+str(e), LOG_CRITICAL)
+                    log("Dumping future log events to console!", LOG_CRITICAL)
+                    log(msg, level)
 
             elif logdest == LOG_CALLBACK:
                 try: logcall(logstring)

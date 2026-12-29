@@ -117,14 +117,15 @@ class WorkerQueues:
             if len(q) >= self._sizes[priority]: raise Full
 
             q.append((key, item))
-            self._cond.notify()
+            self._cond.notify_all()
 
-    def get(self, block=True, timeout=None):
+    # MeshForge fork: `only` serves one queue (see Transport.stamper_job)
+    def get(self, block=True, timeout=None, only=None):
         deadline = None if timeout is None else time.monotonic() + timeout
         with self._cond:
             while True:
                 # Scan queues in priority order
-                for q in self._queues:
+                for q in (self._queues if only is None else (self._queues[only],)):
                     if q: return q.popleft()
                 if not block: raise Empty
                 remaining = None if deadline is None else deadline - time.monotonic()
@@ -230,7 +231,7 @@ class Transport:
     STAMPER_AN_QUEUE_LENGTH     = 32           # TODO: Provisional, wire to config
     STAMP_PR_PRIORITY           = 0
     STAMP_DST_PRIORITY          = 1
-    stamper_thread              = None
+    stamper_threads             = {}           # MeshForge fork: one per stamp queue
     stamper_thread_lock         = Lock()
     stamp_queues                = WorkerQueues((STAMPER_PR_QUEUE_LENGTH, STAMPER_AN_QUEUE_LENGTH))
     pr_stamp_cache              = {}           # Cache of generated path request stamps, keyed on stamp material
@@ -1540,16 +1541,22 @@ class Transport:
 
     @staticmethod
     def ensure_stamper():
-        if Transport.stamper_thread != None and Transport.stamper_thread.is_alive(): return
+        # MeshForge fork: one thread per queue. Upstream runs one for both, so a
+        # first announce stamp (minutes on a small Pi) held every path request.
         with Transport.stamper_thread_lock:
-            if Transport.stamper_thread == None or not Transport.stamper_thread.is_alive():
-                Transport.stamper_thread = threading.Thread(target=Transport.stamper_job, daemon=True)
-                RNS.log("Starting stamp worker", RNS.LOG_DEBUG)
-                Transport.stamper_thread.start()
+            for q in (Transport.STAMP_PR_PRIORITY, Transport.STAMP_DST_PRIORITY):
+                t = Transport.stamper_threads.get(q)
+                if t == None or not t.is_alive():
+                    t = threading.Thread(target=Transport.stamper_job, args=(q,), daemon=True)
+                    Transport.stamper_threads[q] = t
+                    RNS.log("Starting stamp worker", RNS.LOG_DEBUG)
+                    t.start()
 
     @staticmethod
     def enqueue_stamped_announce(destination, app_data=None, path_response=False, attached_interface=None, tag=None):
-        priority = Transport.STAMP_PR_PRIORITY if path_response else Transport.STAMP_DST_PRIORITY
+        # A path response for a destination with no stamp yet waits for that
+        # stamp: it must not wait on the path request thread.
+        priority = Transport.STAMP_PR_PRIORITY if path_response and destination.stamp != None else Transport.STAMP_DST_PRIORITY
         key      = None if path_response else destination.hash
 
         try: Transport.stamp_queues.put(priority, key, ("announce", destination, app_data, path_response, attached_interface, tag))
@@ -1570,9 +1577,9 @@ class Transport:
         Transport.ensure_stamper()
 
     @staticmethod
-    def stamper_job():
+    def stamper_job(only):
         while Transport._should_run:
-            try: key, job = Transport.stamp_queues.get(block=True, timeout=1)
+            try: key, job = Transport.stamp_queues.get(block=True, timeout=1, only=only)
             except Empty: continue
             job_type = job[0]
 

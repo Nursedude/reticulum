@@ -39,6 +39,8 @@ import math
 import mmap
 import itertools
 import contextlib
+import queue
+import signal
 import multiprocessing
 from bisect import bisect_right
 
@@ -495,6 +497,29 @@ def job_simple(stamp_cost, workblock, message_id, size, mode=MODE_STAMP):
     active_jobs.pop(message_id)
     return (None if cancelled else result), rounds
 
+# MeshForge fork: a stamp worker must die with its host. It is forked from a
+# non-main thread, where CPython never runs the inherited Python signal
+# handlers, so it ignored SIGTERM, outlived rnsd and kept both @rns/ listeners
+# bound: the next rnsd then joined a dead socket as a client. Default signals
+# cover a stop; the parent check covers a host that crashed or was killed.
+def _worker_stop_check(stop_event, parent_pid):
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try: signal.signal(sig, signal.SIG_DFL)
+        except ValueError: pass
+    def check():
+        if os.getppid() != parent_pid: os._exit(1)
+        return stop_event.is_set()
+    check()
+    return check
+
+# MeshForge fork: never wait forever for workers that are all dead.
+def _await_worker_result(result_queue, job_procs):
+    while True:
+        alive = any(p.is_alive() for p in job_procs)
+        try: return result_queue.get(timeout=1)
+        except queue.Empty:
+            if not alive: raise RuntimeError("all stamp workers exited without a result")
+
 def job_linux_managed(stamp_cost, workblock, message_id, size, mode=MODE_STAMP):
     ctx = multiprocessing.get_context("fork")
     cores = multiprocessing.cpu_count()
@@ -508,14 +533,16 @@ def job_linux_managed(stamp_cost, workblock, message_id, size, mode=MODE_STAMP):
     with worker_context(ctx, stamp_cost, workblock, message_id) as (stop_event, result_queue, rounds_queue, job_procs):
         RNS.log(f"Starting {jobs} stamp generation workers", RNS.LOG_DEBUG)
         
+        parent_pid = os.getpid()
         def job(stop_event, sc, wb, pn, mode):
+            stop_check = _worker_stop_check(stop_event, parent_pid)
             try: os.nice(NICENESS)
             except: pass
 
             target = target_from_fp(sc)
 
-            if mode == MODE_STAMP: result, rounds, _ = _loop_hash(wb, target, size, stop_event.is_set)
-            else:                  result, rounds, _ = _loop_key(wb, target, stop_event.is_set)
+            if mode == MODE_STAMP: result, rounds, _ = _loop_hash(wb, target, size, stop_check)
+            else:                  result, rounds, _ = _loop_key(wb, target, stop_check)
 
             if not stop_event.is_set():
                 stop_event.set()
@@ -530,7 +557,7 @@ def job_linux_managed(stamp_cost, workblock, message_id, size, mode=MODE_STAMP):
             job_procs.append(p)
             p.start()
         
-        try: stamp = result_queue.get(timeout=None)
+        try: stamp = _await_worker_result(result_queue, job_procs)
         except Exception as e:
             RNS.log(f"Failed to get result from workers: {e}", RNS.LOG_ERROR)
             stamp = None
@@ -585,14 +612,16 @@ def job_linux(stamp_cost, workblock, message_id, size, mode=MODE_STAMP):
     rounds_queue = multiprocessing.Queue()
     if MAX_WORKERS and jobs > MAX_WORKERS: jobs = MAX_WORKERS
 
+    parent_pid = os.getpid()
     def job(stop_event, pn, sc, wb, mode):
+        stop_check = _worker_stop_check(stop_event, parent_pid)
         try: os.nice(NICENESS)
         except: pass
 
         target = target_from_fp(sc)
 
-        if mode == MODE_STAMP: result, rounds, _ = _loop_hash(wb, target, size, stop_event.is_set)
-        else:                  result, rounds, _ = _loop_key(wb, target, stop_event.is_set)
+        if mode == MODE_STAMP: result, rounds, _ = _loop_hash(wb, target, size, stop_check)
+        else:                  result, rounds, _ = _loop_key(wb, target, stop_check)
 
         if not stop_event.is_set():
             stop_event.set()
@@ -610,7 +639,7 @@ def job_linux(stamp_cost, workblock, message_id, size, mode=MODE_STAMP):
     active_jobs[message_id] = [stop_event, result_queue]
 
     try:
-        stamp = result_queue.get()
+        stamp = _await_worker_result(result_queue, job_procs)
 
         # Collect any potential spurious
         # results from worker queue.

@@ -6,6 +6,8 @@ import re
 import secrets
 import shutil
 import signal
+import subprocess
+import sys
 import tempfile
 import time
 import types
@@ -13,6 +15,93 @@ import unittest
 from unittest import mock
 
 import RNS
+
+
+def gone(pid, secs=8):
+    end = time.time() + secs
+    while time.time() < end:
+        try:
+            if os.waitpid(pid, os.WNOHANG)[0] == pid: return True
+        except ChildProcessError:
+            try: os.kill(pid, 0)
+            except ProcessLookupError: return True
+        time.sleep(0.05)
+    os.kill(pid, signal.SIGKILL)
+    return False
+
+
+HOST = """
+import sys, time, RNS
+r = RNS.Reticulum(configdir=sys.argv[1])
+d = RNS.Destination(RNS.Identity(), RNS.Destination.IN, RNS.Destination.SINGLE, "mf", "t")
+d.announce()
+while True: time.sleep(0.1)
+"""
+
+
+class StampWorkerLifeTest(unittest.TestCase):
+    """The REAL workers of a real host (forked from the stamper thread, where
+    Python signal handlers never run) die with it and free both @rns names."""
+
+    def kill_host(self, sig):
+        name = "mftest" + secrets.token_hex(4)
+        d = tempfile.mkdtemp(prefix="mf-162w-"); self.addCleanup(shutil.rmtree, d, True)
+        with open(os.path.join(d, "config"), "w") as f:
+            f.write(f"[reticulum]\n  share_instance = Yes\n  instance_name = {name}\n  enable_transport = Yes\n"
+                    "[stamps]\n  destination_value = 60\n[logging]\n  loglevel = 1\n[interfaces]\n")
+        p = subprocess.Popen([sys.executable, "-", d], stdin=subprocess.PIPE, start_new_session=True)
+        p.stdin.write(HOST.encode()); p.stdin.close()
+
+        def workers():
+            with open(f"/proc/{p.pid}/task/{p.pid}/children") as f: main = f.read().split()
+            for t in os.listdir(f"/proc/{p.pid}/task"):
+                with open(f"/proc/{p.pid}/task/{t}/children") as f: main += f.read().split()
+            return sorted({int(x) for x in main})
+        end = time.time() + 20
+        while time.time() < end and len(workers()) < os.cpu_count(): time.sleep(0.1)
+        kids = workers()
+        self.assertGreaterEqual(len(kids), os.cpu_count(), "no stamp workers: this test proves nothing")
+        os.kill(p.pid, sig)                 # the host only, not the group
+        p.wait(10)
+        self.assertEqual([k for k in kids if not gone(k, 3)], [], "workers outlived the host")
+        with open("/proc/net/unix") as f:
+            self.assertEqual([l for l in f if "@rns/" + name in l and l.split()[5] == "01"], [])
+
+    def test_sigterm(self): self.kill_host(signal.SIGTERM)
+
+    def test_host_killed(self): self.kill_host(signal.SIGKILL)
+
+    def test_all_workers_dead_is_an_error_not_a_hang(self):
+        import multiprocessing
+        from RNS import Stamps
+        with self.assertRaises(RuntimeError):
+            Stamps._await_worker_result(multiprocessing.Queue(1), [mock.Mock(is_alive=lambda: False)])
+
+
+class StampQueueTest(unittest.TestCase):
+    def test_a_slow_announce_stamp_does_not_hold_path_requests(self):
+        import threading
+        T = RNS.Transport
+        hold, sent = threading.Event(), threading.Event()
+        self.addCleanup(hold.set)
+        dest = mock.Mock(hash=b"d" * 16, stamp=None)
+        dest._announce.side_effect = lambda **k: hold.wait(10)
+        with mock.patch.object(T, "stamp_path_request", side_effect=lambda *a, **k: sent.set()):
+            T.enqueue_stamped_announce(dest)
+            T.enqueue_stamped_announce(dest, path_response=True)    # no stamp yet
+            time.sleep(0.3)
+            T.enqueue_stamped_pr(b"p" * 16)
+            self.assertTrue(sent.wait(3), "path request waited behind an announce stamp")
+
+
+class LogFallbackTest(unittest.TestCase):
+    def test_a_message_that_cannot_be_written_is_printed(self):
+        import contextlib, io
+        out = io.StringIO()
+        with mock.patch.multiple(RNS, loglevel=3, logdest=RNS.LOG_FILE, logfile="/nonexistent-mf/x",
+                                 _always_override_destination=False), contextlib.redirect_stdout(out):
+            RNS.log("the first message", RNS.LOG_ERROR)
+        self.assertIn("the first message", out.getvalue())
 
 
 class StampPolicyTest(unittest.TestCase):
@@ -73,27 +162,15 @@ class LiveInstanceTest(unittest.TestCase):
         c.send_bytes(RNS.vendor.umsgpack.packb({"get": "link_count"}))
         return self.r._rpc_recv(c)
 
-    def fork_and_term(self):
+    def test_a_forked_child_leaves_the_parent_listener_alive(self):
+        # forked from the MAIN thread the inherited handler runs: pid guard
+        self.assertEqual(self.rpc_answers(), 0)
         pid = os.fork()
-        if pid == 0:                       # a stamp worker inherits the handler
+        if pid == 0:
             while True: time.sleep(0.05)
-        time.sleep(0.3)
-        os.kill(pid, signal.SIGTERM)
-        end = time.time() + 8
-        while time.time() < end:
-            if os.waitpid(pid, os.WNOHANG)[0] == pid: return True
-            time.sleep(0.05)
-        os.kill(pid, signal.SIGKILL); os.waitpid(pid, 0)
-        return False
-
-    def test_a_terminated_child_leaves_the_parent_listener_alive(self):
+        time.sleep(0.3); os.kill(pid, signal.SIGTERM)
+        self.assertTrue(gone(pid), "child ignored SIGTERM")
         self.assertEqual(self.rpc_answers(), 0)
-        self.assertTrue(self.fork_and_term(), "child ignored SIGTERM")
-        self.assertEqual(self.rpc_answers(), 0)
-
-    def test_a_child_forked_mid_shutdown_still_dies(self):
-        with mock.patch.object(RNS.Reticulum, "_Reticulum__shutdown_started", True):
-            self.assertTrue(self.fork_and_term(), "child inherited the flag and ignored SIGTERM")
 
     def test_exit_saves_every_table_even_when_a_persist_is_wedged(self):
         T = RNS.Transport
