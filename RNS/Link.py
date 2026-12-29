@@ -1,6 +1,6 @@
 # Reticulum License
 #
-# Copyright (c) 2016-2025 Mark Qvist
+# Copyright (c) 2016-2026 Mark Qvist
 #
 # Permission is hereby granted, free of charge, to any person obtaining a copy
 # of this software and associated documentation files (the "Software"), to deal
@@ -28,11 +28,12 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-from RNS.Cryptography import X25519PrivateKey, X25519PublicKey, Ed25519PrivateKey, Ed25519PublicKey
-from RNS.Cryptography import Token
+from RNS.Cryptography import X25519PrivateKey, X25519PublicKey, Ed25519PrivateKey, Ed25519PublicKey, Token
+from RNS.Stamps import stamp_valid, stamp_value, generate_stamped_key, cancel_work
 from RNS.Channel import Channel, LinkChannelOutlet
 
 from time import sleep
+from collections import deque
 from .vendor import umsgpack as umsgpack
 import threading
 import inspect
@@ -70,7 +71,7 @@ class Link:
     ECPUBSIZE         = 32+32
     KEYSIZE           = 32
 
-    MDU = math.floor((RNS.Reticulum.MTU-RNS.Reticulum.IFAC_MIN_SIZE-RNS.Reticulum.HEADER_MINSIZE-RNS.Identity.TOKEN_OVERHEAD)/RNS.Identity.AES128_BLOCKSIZE)*RNS.Identity.AES128_BLOCKSIZE - 1
+    MDU = math.floor((RNS.Reticulum.MTU-RNS.Reticulum.IFAC_MIN_SIZE-RNS.Reticulum.HEADER_MINSIZE-RNS.Identity.TOKEN_OVERHEAD)/RNS.Identity.AES256_BLOCKSIZE)*RNS.Identity.AES256_BLOCKSIZE - 1
 
     ESTABLISHMENT_TIMEOUT_PER_HOP = RNS.Reticulum.DEFAULT_PER_HOP_TIMEOUT
     """
@@ -116,6 +117,7 @@ class Link:
     TIMEOUT             = 0x01
     INITIATOR_CLOSED    = 0x02
     DESTINATION_CLOSED  = 0x03
+    STAMP_FAILURE       = 0x04
 
     ACCEPT_NONE         = 0x00
     ACCEPT_APP          = 0x01
@@ -143,6 +145,8 @@ class Link:
 
     MTU_BYTEMASK        = 0x1FFFFF
     MODE_BYTEMASK       = 0xE0
+
+    PACKET_MAX_PENDING  = 2048
 
     @staticmethod
     def signalling_bytes(mtu, mode):
@@ -186,28 +190,35 @@ class Link:
     def validate_request(owner, data, packet):
         if len(data) == Link.ECPUBSIZE or len(data) == Link.ECPUBSIZE+Link.LINK_MTU_SIZE:
             try:
-                link = Link(owner = owner, peer_pub_bytes=data[:Link.ECPUBSIZE//2], peer_sig_pub_bytes=data[Link.ECPUBSIZE//2:Link.ECPUBSIZE])
+                peer_pub_bytes     = data[:Link.ECPUBSIZE//2]
+                peer_sig_pub_bytes = data[Link.ECPUBSIZE//2:Link.ECPUBSIZE]
+                stamp_material     = owner.hash + peer_sig_pub_bytes
+                value              = stamp_value(stamp_material, peer_pub_bytes)
+
+                if RNS.Transport.LR_STAMPS_ENFORCED and not stamp_valid(peer_pub_bytes, owner.get_link_cost(), stamp_material): raise ValueError(f"Insufficient link request stamp value {value}")
+
+                link = Link(owner=owner, peer_pub_bytes=peer_pub_bytes, peer_sig_pub_bytes=peer_sig_pub_bytes)
                 link.set_link_id(packet)
+                link.stamp_cost = value
+                link.stamp_status = True
 
                 if len(data) == Link.ECPUBSIZE+Link.LINK_MTU_SIZE:
-                    RNS.log("Link request includes MTU signalling", RNS.LOG_DEBUG) # TODO: Remove debug
-                    try: link.mtu = Link.mtu_from_lr_packet(packet) or Reticulum.MTU
+                    RNS.log("Link request includes MTU signalling", RNS.LOG_EXTREME) if RNS.sl(RNS.LOG_EXTREME) else None
+                    try: link.mtu = Link.mtu_from_lr_packet(packet) or RNS.Reticulum.MTU
                     except Exception as e:
                         RNS.trace_exception(e)
                         link.mtu = RNS.Reticulum.MTU
 
                 link.mode = Link.mode_from_lr_packet(packet)
-                
-                # TODO: Remove debug
-                RNS.log(f"Incoming link request with mode {Link.MODE_DESCRIPTIONS[link.mode]}", RNS.LOG_DEBUG)
+                RNS.log(f"Incoming link request with mode {Link.MODE_DESCRIPTIONS[link.mode]}", RNS.LOG_DEBUG) if RNS.sl(RNS.LOG_DEBUG) else None
 
                 link.update_mdu()
                 link.destination = packet.destination
                 link.establishment_timeout = Link.ESTABLISHMENT_TIMEOUT_PER_HOP * max(1, packet.hops) + Link.KEEPALIVE
                 link.establishment_cost += len(packet.raw)
-                RNS.log(f"Validating link request {RNS.prettyhexrep(link.link_id)}", RNS.LOG_DEBUG)
-                RNS.log(f"Link MTU configured to {RNS.prettysize(link.mtu)}", RNS.LOG_EXTREME)
-                RNS.log(f"Establishment timeout is {RNS.prettytime(link.establishment_timeout)} for incoming link request "+RNS.prettyhexrep(link.link_id), RNS.LOG_EXTREME)
+                RNS.log(f"Validating link request {RNS.prettyhexrep(link.link_id)} with value {value}", RNS.LOG_DEBUG) if RNS.sl(RNS.LOG_DEBUG) else None
+                RNS.log(f"Link MTU configured to {RNS.prettysize(link.mtu)}", RNS.LOG_EXTREME) if RNS.sl(RNS.LOG_EXTREME) else None
+                RNS.log(f"Establishment timeout is {RNS.prettytime(link.establishment_timeout)} for incoming link request {RNS.prettyhexrep(link.link_id)}", RNS.LOG_EXTREME) if RNS.sl(RNS.LOG_EXTREME) else None
                 link.handshake()
                 link.attached_interface = packet.receiving_interface
                 link.prove()
@@ -217,21 +228,23 @@ class Link:
                 link.__update_phy_stats(packet, force_update=True)
                 link.start_watchdog()
 
-                RNS.log("Incoming link request "+str(link)+" accepted on "+str(link.attached_interface), RNS.LOG_DEBUG)
+                RNS.log(f"Incoming link request {link} accepted on {link.attached_interface}", RNS.LOG_DEBUG) if RNS.sl(RNS.LOG_DEBUG) else None
                 return link
 
             except Exception as e:
-                RNS.log(f"Validating link request failed: {e}", RNS.LOG_VERBOSE)
+                RNS.log(f"Validating incoming link request failed: {e}", RNS.LOG_DEBUG) if RNS.sl(RNS.LOG_DEBUG) else None
                 return None
 
         else:
-            RNS.log(f"Invalid link request payload size of {len(data)} bytes, dropping request", RNS.LOG_DEBUG)
+            RNS.log(f"Invalid link request payload size of {len(data)} bytes, dropping request", RNS.LOG_DEBUG) if RNS.sl(RNS.LOG_DEBUG) else None
             return None
 
 
     def __init__(self, destination=None, established_callback=None, closed_callback=None, owner=None, peer_pub_bytes=None, peer_sig_pub_bytes=None, mode=MODE_DEFAULT):
         if destination != None and destination.type != RNS.Destination.SINGLE: raise TypeError("Links can only be established to the \"single\" destination type")
+        if not mode in Link.ENABLED_MODES: raise TypeError(f"Requested link mode {Link.MODE_DESCRIPTIONS[mode]} not enabled")
         self.mode = mode
+        self.link_id = None
         self.rtt = None
         self.mtu = RNS.Reticulum.MTU
         self.establishment_cost = 0
@@ -244,6 +257,11 @@ class Link:
         self.outgoing_resources = []
         self.incoming_resources = []
         self.pending_requests   = []
+        self.packet_max_pending = Link.PACKET_MAX_PENDING
+        self.pending_packets    = deque(maxlen=self.packet_max_pending)
+        self.callback_condition = threading.Condition()
+        self.callback_thread    = None
+        self.inbound_dropped    = 0
         self.last_inbound = 0
         self.last_outbound = 0
         self.last_keepalive = 0
@@ -262,12 +280,28 @@ class Link:
         self.stale_time = Link.STALE_TIME
         self.watchdog_lock = False
         self.status = Link.PENDING
+        self.stamp_status = None
+        self.stamp_job_id = None
         self.activated_at = None
         self.type = RNS.Destination.LINK
         self.owner = owner
         self.destination = destination
         self.expected_hops = None
+        self.rebalanced = None
         self.attached_interface = None
+        self.stamp_cost = None
+        self.stamp_material = None
+        self.packet = None
+        self.token = None
+        self.hash = None
+        self.prv = None
+        self.prv_bytes = None
+        self.sig_prv = None
+        self.pub = None
+        self.pub_bytes = None
+        self.sig_pub = None
+        self.sig_pub_bytes = None
+        self.__defer_keys = False
         self.__remote_identity = None
         self.__track_phy_stats = False
         self._channel = None
@@ -280,21 +314,24 @@ class Link:
         else:
             self.initiator = True
             self.expected_hops = RNS.Transport.hops_to(self.destination.hash)
-            self.establishment_timeout  = RNS.Reticulum.get_instance().get_first_hop_timeout(destination.hash)
-            self.establishment_timeout += Link.ESTABLISHMENT_TIMEOUT_PER_HOP * max(1, RNS.Transport.hops_to(destination.hash))
-            self.prv     = X25519PrivateKey.generate()
-            self.sig_prv = Ed25519PrivateKey.generate()
+            self.establishment_timeout  = RNS.Reticulum.get_instance().get_first_hop_timeout(self.destination.hash)
+            self.establishment_timeout += Link.ESTABLISHMENT_TIMEOUT_PER_HOP * max(1, RNS.Transport.hops_to(self.destination.hash))
+            self.stamp_cost = RNS.Identity.recall_link_cost(self.destination.hash)
+            if self.stamp_cost == None and RNS.Transport.ALWAYS_STAMP_LRS: self.stamp_cost = RNS.Transport.LR_COST
 
-        self.token  = None
-        
-        self.pub = self.prv.public_key()
-        self.pub_bytes = self.pub.public_bytes()
+            if self.stamp_cost and RNS.Transport.STAMP_LRS: self.__defer_keys = True
+            else:
+                self.prv     = X25519PrivateKey.generate()
+                self.sig_prv = Ed25519PrivateKey.generate()
 
-        self.sig_pub = self.sig_prv.public_key()
-        self.sig_pub_bytes = self.sig_pub.public_bytes()
+        if not self.__defer_keys:
+            self.pub           = self.prv.public_key()
+            self.pub_bytes     = self.pub.public_bytes()
+            self.sig_pub       = self.sig_prv.public_key()
+            self.sig_pub_bytes = self.sig_pub.public_bytes()
 
         if peer_pub_bytes == None:
-            self.peer_pub = None
+            self.peer_pub       = None
             self.peer_pub_bytes = None
 
         else: self.load_peer(peer_pub_bytes, peer_sig_pub_bytes)
@@ -303,26 +340,99 @@ class Link:
         if closed_callback != None:      self.set_link_closed_callback(closed_callback)
 
         if self.initiator:
-            signalling_bytes = b""
-            nh_hw_mtu = RNS.Transport.next_hop_interface_hw_mtu(destination.hash)
-            if RNS.Reticulum.link_mtu_discovery() and nh_hw_mtu:
-                signalling_bytes = Link.signalling_bytes(nh_hw_mtu, self.mode)
-                RNS.log(f"Signalling link MTU of {RNS.prettysize(nh_hw_mtu)} for link", RNS.LOG_DEBUG) # TODO: Remove debug
-            else: signalling_bytes = Link.signalling_bytes(RNS.Reticulum.MTU, self.mode)
-            RNS.log(f"Establishing link with mode {Link.MODE_DESCRIPTIONS[self.mode]}", RNS.LOG_DEBUG) # TODO: Remove debug
-            self.request_data = self.pub_bytes+self.sig_pub_bytes+signalling_bytes
-            self.packet = RNS.Packet(destination, self.request_data, packet_type=RNS.Packet.LINKREQUEST)
-            self.packet.pack()
-            self.establishment_cost += len(self.packet.raw)
-            self.set_link_id(self.packet)
-            RNS.Transport.register_link(self)
-            self.request_time = time.time()
-            self.start_watchdog()
-            self.packet.send()
-            self.had_outbound()
-            RNS.log("Link request "+RNS.prettyhexrep(self.link_id)+" sent to "+str(self.destination), RNS.LOG_DEBUG)
-            RNS.log(f"Establishment timeout is {RNS.prettytime(self.establishment_timeout)} for link request "+RNS.prettyhexrep(self.link_id), RNS.LOG_EXTREME)
+            if not self.__defer_keys: self.__initiate()
+            else: threading.Thread(target=self.__initiate, daemon=True).start()
 
+    def __stamp_failed(self):
+        if self.status != Link.CLOSED:
+            self.teardown_reason = Link.STAMP_FAILURE
+            self.stamp_status = False
+            self.status = Link.CLOSED
+            self.link_closed()
+
+    def __initiate(self):
+        if self.status != Link.PENDING: return
+        if self.__defer_keys:
+            try:
+                def stamp_watchdog():
+                    deadline = time.time() + RNS.Transport.LINK_STAMP_TIMEOUT
+                    while self.stamp_status == None and time.time() <= deadline: time.sleep(1)
+                    if time.time() > deadline and self.stamp_job_id and not self.stamp_status:
+                        cancel_work(self.stamp_job_id)
+                        RNS.log(f"Stamp generation timed out for link request to {RNS.prettyhexrep(self.destination.hash)}", RNS.LOG_NOTICE)
+
+                self.sig_prv        = Ed25519PrivateKey.generate()
+                self.sig_pub        = self.sig_prv.public_key()
+                self.sig_pub_bytes  = self.sig_pub.public_bytes()
+                self.stamp_material = self.destination.hash + self.sig_pub_bytes
+
+                RNS.log(f"Starting stamp generation for link request to {self.destination}", RNS.LOG_DEBUG)
+                self.stamp_job_id = self.stamp_material
+                threading.Thread(target=stamp_watchdog, daemon=True).start()
+                stamped_key, v = generate_stamped_key(material=self.stamp_material, stamp_cost=self.stamp_cost)
+                self.stamp_job_id = None
+
+                if stamped_key:
+                    stamped_prv    = stamped_key[0]
+                    self.prv       = X25519PrivateKey.from_private_bytes(stamped_prv)
+                    self.prv_bytes = self.prv.private_bytes()
+                    self.pub       = self.prv.public_key()
+                    self.pub_bytes = self.pub.public_bytes()
+
+                    if self.prv_bytes != stamped_prv or self.prv.public_key().public_bytes() != stamped_key[1]:
+                        RNS.log(f"Stamped link request key generation mismatch, aborting link establishment", RNS.LOG_WARNING)
+                        self.__stamp_failed()
+                        return
+
+                    self.stamp_status = True
+
+                else:
+                    self.__stamp_failed()
+                    return
+
+            except Exception as e:
+                RNS.log(f"Error while generating link request stamp: {e}", RNS.LOG_ERROR)
+                RNS.trace_exception(e)
+                self.__stamp_failed()
+                return
+
+        if self.status != Link.PENDING: return
+
+        signalling_bytes = b""
+        nh_hw_mtu = RNS.Transport.next_hop_interface_hw_mtu(self.destination.hash)
+        if RNS.Reticulum.link_mtu_discovery() and nh_hw_mtu:
+            signalling_bytes = Link.signalling_bytes(nh_hw_mtu, self.mode)
+            RNS.log(f"Signalling link MTU of {RNS.prettysize(nh_hw_mtu)} for link", RNS.LOG_PATHING) if RNS.sl(RNS.LOG_PATHING) else None
+        else: signalling_bytes = Link.signalling_bytes(RNS.Reticulum.MTU, self.mode)
+        request_data = self.pub_bytes+self.sig_pub_bytes+signalling_bytes
+        self.packet = RNS.Packet(self.destination, request_data, packet_type=RNS.Packet.LINKREQUEST)
+        self.packet.pack()
+        self.establishment_cost += len(self.packet.raw)
+        self.set_link_id(self.packet)
+        RNS.Transport.register_link(self)
+        self.request_time = time.time()
+        self.start_watchdog()
+        self.packet.send()
+        self.had_outbound()
+        RNS.log(f"Link request {RNS.prettyhexrep(self.link_id)} sent to {self.destination}", RNS.LOG_DEBUG)
+        RNS.log(f"Establishment timeout is {RNS.prettytime(self.establishment_timeout)} for link request {RNS.prettyhexrep(self.link_id)}", RNS.LOG_EXTREME)
+
+    def __callback_loop(self):
+        try:
+            while self.status < Link.CLOSED:
+                batch = []
+                with self.callback_condition:
+                    while len(self.pending_packets) == 0 and self.status < Link.CLOSED: self.callback_condition.wait(0.2)
+                    batch = list(self.pending_packets)
+                    self.pending_packets.clear()
+
+                if self.callbacks.packet:
+                    for plaintext, packet in batch:
+                        try: self.callbacks.packet(plaintext, packet)
+                        except Exception as e: RNS.log(f"Error while running external link packet callback on {self}: {e}", RNS.LOG_ERROR)
+
+        except Exception as e: RNS.log(f"Error in {self} callback handler: {e}", RNS.LOG_ERROR)
+        finally: self.callback_thread = None
 
     def load_peer(self, peer_pub_bytes, peer_sig_pub_bytes):
         self.peer_pub_bytes = peer_pub_bytes
@@ -395,13 +505,13 @@ class Link:
                 signalling_bytes = b""
                 confirmed_mtu = None
                 mode = Link.mode_from_lp_packet(packet)
-                RNS.log(f"Validating link request proof with mode {Link.MODE_DESCRIPTIONS[mode]}", RNS.LOG_DEBUG) # TODO: Remove debug
+                RNS.log(f"Validating link request proof with mode {Link.MODE_DESCRIPTIONS[mode]}", RNS.LOG_DEBUG) if RNS.sl(RNS.LOG_DEBUG) else None
                 if mode != self.mode: raise TypeError(f"Invalid link mode {mode} in link request proof")
                 if len(packet.data) == RNS.Identity.SIGLENGTH//8+Link.ECPUBSIZE//2+Link.LINK_MTU_SIZE:
                     confirmed_mtu = Link.mtu_from_lp_packet(packet)
                     signalling_bytes = Link.signalling_bytes(confirmed_mtu, mode)
                     packet.data = packet.data[:RNS.Identity.SIGLENGTH//8+Link.ECPUBSIZE//2]
-                    RNS.log(f"Destination confirmed link MTU of {RNS.prettysize(confirmed_mtu)}", RNS.LOG_DEBUG) # TODO: Remove debug
+                    RNS.log(f"Destination confirmed link MTU of {RNS.prettysize(confirmed_mtu)}", RNS.LOG_DEBUG) if RNS.sl(RNS.LOG_DEBUG) else None
 
                 if self.initiator and len(packet.data) == RNS.Identity.SIGLENGTH//8+Link.ECPUBSIZE//2:
                     peer_pub_bytes = packet.data[RNS.Identity.SIGLENGTH//8:RNS.Identity.SIGLENGTH//8+Link.ECPUBSIZE//2]
@@ -426,7 +536,8 @@ class Link:
                         self.activated_at = time.time()
                         self.last_proof = self.activated_at
                         RNS.Transport.activate_link(self)
-                        RNS.log("Link "+str(self)+" established with "+str(self.destination)+", RTT is "+RNS.prettyshorttime(self.rtt), RNS.LOG_DEBUG)
+                        RNS.Transport.mark_path_responsive(self.destination.hash)
+                        RNS.log(f"Link {self} established with {self.destination}, RTT is {RNS.prettyshorttime(self.rtt)}", RNS.LOG_DEBUG) if RNS.sl(RNS.LOG_DEBUG) else None
                         
                         if self.rtt != None and self.establishment_cost != None and self.rtt > 0 and self.establishment_cost > 0:
                             self.establishment_rate = self.establishment_cost/self.rtt
@@ -444,7 +555,7 @@ class Link:
                             thread.daemon = True
                             thread.start()
 
-                    else: RNS.log("Invalid link proof signature received by "+str(self)+". Ignoring.", RNS.LOG_DEBUG)
+                    else: RNS.log(f"Invalid link proof signature received by {self}. Ignoring.", RNS.LOG_DEBUG) if RNS.sl(RNS.LOG_DEBUG) else None
         
         except Exception as e:
             self.status = Link.CLOSED
@@ -471,7 +582,8 @@ class Link:
             self.had_outbound()
 
 
-    def request(self, path, data = None, response_callback = None, failed_callback = None, progress_callback = None, timeout = None):
+    def request(self, path, data=None, response_callback=None, failed_callback=None, progress_callback=None,
+                timeout=None, max_response_size=None):
         """
         Sends a request to the remote peer.
 
@@ -479,6 +591,7 @@ class Link:
         :param response_callback: An optional function or method with the signature *response_callback(request_receipt)* to be called when a response is received. See the :ref:`Request Example<example-request>` for more info.
         :param failed_callback: An optional function or method with the signature *failed_callback(request_receipt)* to be called when a request fails. See the :ref:`Request Example<example-request>` for more info.
         :param progress_callback: An optional function or method with the signature *progress_callback(request_receipt)* to be called when progress is made receiving the response. Progress can be accessed as a float between 0.0 and 1.0 by the *request_receipt.progress* property.
+        :param max_response_size: An optional maximum accepted response size, in bytes as an integer.
         :param timeout: An optional timeout in seconds for the request. If *None* is supplied it will be calculated based on link RTT.
         :returns: A :ref:`RNS.RequestReceipt<api-requestreceipt>` instance if the request was sent, or *False* if it was not.
         """
@@ -496,22 +609,21 @@ class Link:
             if packet_receipt == False: return False
             else:
                 packet_receipt.set_timeout(timeout)
-                return RequestReceipt(self, packet_receipt = packet_receipt, response_callback = response_callback,
-                                      failed_callback = failed_callback, progress_callback = progress_callback,
-                                      timeout = timeout, request_size = len(packed_request))
-            
+                return RequestReceipt(self, packet_receipt=packet_receipt, response_callback=response_callback,
+                                      failed_callback=failed_callback, progress_callback=progress_callback, timeout=timeout,
+                                      request_size=len(packed_request), max_response_size=max_response_size)
         else:
             request_id = RNS.Identity.truncated_hash(packed_request)
             RNS.log("Sending request "+RNS.prettyhexrep(request_id)+" as resource.", RNS.LOG_DEBUG)
             request_resource = RNS.Resource(packed_request, self, request_id = request_id, is_response = False, timeout = timeout)
 
-            return RequestReceipt(self, resource = request_resource, response_callback = response_callback,
-                                  failed_callback = failed_callback, progress_callback = progress_callback,
-                                  timeout = timeout, request_size = len(packed_request))
+            return RequestReceipt(self, resource=request_resource, response_callback=response_callback,
+                                  failed_callback=failed_callback, progress_callback=progress_callback, timeout=timeout,
+                                  request_size=len(packed_request), max_response_size=max_response_size)
 
     def update_mdu(self):
         self.mdu = self.mtu - RNS.Reticulum.HEADER_MAXSIZE - RNS.Reticulum.IFAC_MIN_SIZE
-        self.mdu = math.floor((self.mtu-RNS.Reticulum.IFAC_MIN_SIZE-RNS.Reticulum.HEADER_MINSIZE-RNS.Identity.TOKEN_OVERHEAD)/RNS.Identity.AES128_BLOCKSIZE)*RNS.Identity.AES128_BLOCKSIZE - 1
+        self.mdu = math.floor((self.mtu-RNS.Reticulum.IFAC_MIN_SIZE-RNS.Reticulum.HEADER_MINSIZE-RNS.Identity.TOKEN_OVERHEAD)/RNS.Identity.AES256_BLOCKSIZE)*RNS.Identity.AES256_BLOCKSIZE - 1
 
     def rtt_packet(self, packet):
         try:
@@ -593,7 +705,7 @@ class Link:
 
     def get_expected_rate(self):
         """
-        :returns: The packet expected in-flight data rate of an established link.
+        :returns: The expected in-flight data rate of an established link.
         """
         if self.status == Link.ACTIVE: return self.expected_rate
         else:                          return None
@@ -669,6 +781,7 @@ class Link:
         self.status = Link.CLOSED
         if self.initiator: self.teardown_reason = Link.INITIATOR_CLOSED
         else: self.teardown_reason = Link.DESTINATION_CLOSED
+        if self.stamp_job_id: cancel_work(self.stamp_job_id); self.stamp_status = False
         self.link_closed()
 
     def teardown_packet(self, packet):
@@ -683,8 +796,8 @@ class Link:
         except Exception as e: pass
 
     def link_closed(self):
-        for resource in self.incoming_resources: resource.cancel()
-        for resource in self.outgoing_resources: resource.cancel()
+        for resource in self.incoming_resources.copy(): resource.cancel()
+        for resource in self.outgoing_resources.copy(): resource.cancel()
         if self._channel: self._channel._shutdown()
             
         self.prv = None
@@ -746,17 +859,17 @@ class Link:
                     last_inbound = max(max(self.last_inbound, self.last_proof), activated_at)
                     now = time.time()
 
-                    if now >= last_inbound + self.keepalive:
+                    if now >= last_inbound + self.keepalive or now >= self.last_outbound + self.keepalive:
                         if self.initiator and now >= self.last_keepalive + self.keepalive:
                             self.send_keepalive()
 
-                        if time.time() >= last_inbound + self.stale_time:
+                        if now >= last_inbound + self.stale_time:
                             sleep_time = self.rtt * self.keepalive_timeout_factor + Link.STALE_GRACE
                             self.status = Link.STALE
 
                         else: sleep_time = self.keepalive
                     
-                    else: sleep_time = (last_inbound + self.keepalive) - time.time()
+                    else: sleep_time = (last_inbound + self.keepalive) - now
 
                 elif self.status == Link.STALE:
                     sleep_time = 0.001
@@ -766,9 +879,9 @@ class Link:
                     self.link_closed()
 
 
-                if sleep_time == 0: RNS.log("Warning! Link watchdog sleep time of 0!", RNS.LOG_ERROR)
+                if sleep_time == 0: RNS.log(f"Link watchdog sleep time of 0 on {self}", RNS.LOG_ERROR)
                 if sleep_time == None or sleep_time < 0:
-                    RNS.log("Timing error! Tearing down link "+str(self)+" now.", RNS.LOG_ERROR)
+                    RNS.log(f"Timing error, tearing down link {self} now", RNS.LOG_ERROR)
                     self.teardown()
                     sleep_time = 0.1
 
@@ -854,19 +967,26 @@ class Link:
                     identity_string = str(self.get_remote_identity()) if self.get_remote_identity() != None else "<Unknown>"
                     RNS.log("Request "+RNS.prettyhexrep(request_id)+" from "+identity_string+" not allowed for: "+str(path), RNS.LOG_DEBUG)
 
-    def handle_response(self, request_id, response_data, response_size, response_transfer_size, metadata=None, update_sizes=False):
+    def handle_response(self, request_id, response_data, response_size, response_transfer_size, metadata=None, update_sizes=False, check_size=False):
         if self.status == Link.ACTIVE:
             remove = None
             for pending_request in self.pending_requests:
                 if pending_request.request_id == request_id:
+                    if not check_size or pending_request.max_response_size == None: size_ok = True
+                    else: size_ok = response_size <= pending_request.max_response_size
+
                     remove = pending_request
+
                     try:
                         if update_sizes:
                             pending_request.response_size = response_size
                             if pending_request.response_transfer_size == None: pending_request.response_transfer_size = 0
                             pending_request.response_transfer_size += response_transfer_size
 
-                        pending_request.response_received(response_data, metadata)
+                        if size_ok: pending_request.response_received(response_data, metadata)
+                        else:
+                            RNS.log(f"Rejected response with excessive size {RNS.prettysize(response_size)} on {self}", RNS.LOG_DEBUG) if RNS.sl(RNS.LOG_DEBUG) else None
+                            pending_request.response_rejected()
 
                     except Exception as e: RNS.log("Error occurred while handling response. The contained exception was: "+str(e), RNS.LOG_ERROR)
                     break
@@ -921,6 +1041,13 @@ class Link:
 
     def receive(self, packet):
         self.watchdog_lock = True
+        try: self.__receive(packet)
+        except Exception as e:
+            RNS.log(f"Error on {self} while receiving packet: {e}", RNS.LOG_ERROR)
+            RNS.trace_exception(e)
+        finally: self.watchdog_lock = False
+
+    def __receive(self, packet):
         if not self.status == Link.CLOSED and not (self.initiator and packet.context == RNS.Packet.KEEPALIVE and packet.data == bytes([0xFF])):
             if packet.receiving_interface != self.attached_interface:
                 RNS.log(f"Link-associated packet received on unexpected interface {packet.receiving_interface} instead of {self.attached_interface}! Someone might be trying to manipulate your communication!", RNS.LOG_ERROR)
@@ -929,6 +1056,7 @@ class Link:
                 if packet.context != RNS.Packet.KEEPALIVE: self.last_data = self.last_inbound
                 self.rx += 1
                 self.rxbytes += len(packet.data)
+                RNS.Transport.link_rxb += len(packet.raw)
                 if self.status == Link.STALE: self.status = Link.ACTIVE
 
                 if packet.packet_type == RNS.Packet.DATA:
@@ -940,9 +1068,17 @@ class Link:
                             self.__update_phy_stats(packet, query_shared=True)
 
                             if self.callbacks.packet != None:
-                                thread = threading.Thread(target=self.callbacks.packet, args=(plaintext, packet))
-                                thread.daemon = True
-                                thread.start()
+                                with self.callback_condition:
+                                    if not self.callback_thread:
+                                        self.callback_thread = threading.Thread(target=self.__callback_loop, daemon=True)
+                                        self.callback_thread.start()
+
+                                    if len(self.pending_packets) >= self.pending_packets.maxlen:
+                                        RNS.log(f"External packet callback not consuming packets fast enough, dropped inbound packet on {self}", RNS.LOG_DEBUG) if RNS.sl(RNS.LOG_DEBUG) else None
+                                        self.inbound_dropped += 1
+
+                                    self.pending_packets.append((plaintext, packet))
+                                    self.callback_condition.notify()
                             
                             if self.destination.proof_strategy == RNS.Destination.PROVE_ALL:
                                 packet.prove()
@@ -982,9 +1118,13 @@ class Link:
                             request_id = packet.getTruncatedHash()
                             packed_request = self.decrypt(packet.data)
                             if packed_request != None:
-                                unpacked_request = umsgpack.unpackb(packed_request)
-                                def job(): self.handle_request(request_id, unpacked_request)
-                                threading.Thread(target=job, daemon=True).start()
+                                if self.destination.max_request_size == None: size_ok = True
+                                else: size_ok = len(packed_request) <= self.destination.max_request_size
+                                if not size_ok: RNS.log(f"Ignored request with excessive size {RNS.prettysize(len(packed_request))} on {self.destination}", RNS.LOG_DEBUG) if RNS.sl(RNS.LOG_DEBUG) else None
+                                else:
+                                    unpacked_request = umsgpack.unpackb(packed_request)
+                                    def job(): self.handle_request(request_id, unpacked_request)
+                                    threading.Thread(target=job, daemon=True).start()
                                 self.__update_phy_stats(packet, query_shared=True)
                         except Exception as e: RNS.log("Error occurred while handling request. The contained exception was: "+str(e), RNS.LOG_ERROR)
 
@@ -996,7 +1136,7 @@ class Link:
                                 request_id = unpacked_response[0]
                                 response_data = unpacked_response[1]
                                 transfer_size = len(umsgpack.packb(response_data))-2
-                                def job(): self.handle_response(request_id, response_data, transfer_size, transfer_size, update_sizes=True)
+                                def job(): self.handle_response(request_id, response_data, transfer_size, transfer_size, update_sizes=True, check_size=True)
                                 threading.Thread(target=job, daemon=True).start()
                                 self.__update_phy_stats(packet, query_shared=True)
                         except Exception as e: RNS.log("Error occurred while handling response. The contained exception was: "+str(e), RNS.LOG_ERROR)
@@ -1017,21 +1157,33 @@ class Link:
                             try:
                                 if RNS.ResourceAdvertisement.is_request(packet):
                                     if self.destination.request_handlers:
-                                        RNS.Resource.accept(packet, callback=self.request_resource_concluded)
+                                        if self.destination.max_request_size == None: size_ok = True
+                                        else: size_ok = RNS.ResourceAdvertisement.read_size(packet) <= self.destination.max_request_size
+                                        if size_ok: RNS.Resource.accept(packet, callback=self.request_resource_concluded)
+                                        else:
+                                            RNS.Resource.reject(packet)
+                                            RNS.log(f"Rejected request with excessive size {RNS.prettysize(RNS.ResourceAdvertisement.read_size(packet))} on {self}", RNS.LOG_DEBUG) if RNS.sl(RNS.LOG_DEBUG) else None
                                 elif RNS.ResourceAdvertisement.is_response(packet):
                                     request_id = RNS.ResourceAdvertisement.read_request_id(packet)
                                     for pending_request in self.pending_requests:
                                         if pending_request.request_id == request_id:
-                                            response_resource = RNS.Resource.accept(packet, callback=self.response_resource_concluded, progress_callback=pending_request.response_resource_progress, request_id = request_id)
-                                            if response_resource != None:
-                                                if pending_request.response_size == None:
-                                                    pending_request.response_size = RNS.ResourceAdvertisement.read_size(packet)
-                                                if pending_request.response_transfer_size == None:
-                                                    pending_request.response_transfer_size = 0
-                                                pending_request.response_transfer_size += RNS.ResourceAdvertisement.read_transfer_size(packet)
-                                                if pending_request.started_at == None:
-                                                    pending_request.started_at = time.time()
-                                                pending_request.response_resource_progress(response_resource)
+                                            if pending_request.max_response_size == None: size_ok = True
+                                            else: size_ok = RNS.ResourceAdvertisement.read_size(packet) <= pending_request.max_response_size
+                                            if not size_ok:
+                                                RNS.Resource.reject(packet)
+                                                pending_request.response_rejected()
+                                                RNS.log(f"Rejected response with excessive size {RNS.prettysize(RNS.ResourceAdvertisement.read_size(packet))} on {self}", RNS.LOG_DEBUG) if RNS.sl(RNS.LOG_DEBUG) else None
+                                            else:
+                                                response_resource = RNS.Resource.accept(packet, callback=self.response_resource_concluded, progress_callback=pending_request.response_resource_progress, request_id = request_id)
+                                                if response_resource != None:
+                                                    if pending_request.response_size == None:
+                                                        pending_request.response_size = RNS.ResourceAdvertisement.read_size(packet)
+                                                    if pending_request.response_transfer_size == None:
+                                                        pending_request.response_transfer_size = 0
+                                                    pending_request.response_transfer_size += RNS.ResourceAdvertisement.read_transfer_size(packet)
+                                                    if pending_request.started_at == None:
+                                                        pending_request.started_at = time.time()
+                                                    pending_request.response_resource_progress(response_resource)
                                 elif self.resource_strategy == Link.ACCEPT_NONE: pass
                                 elif self.resource_strategy == Link.ACCEPT_APP:
                                     if self.callbacks.resource != None:
@@ -1099,9 +1251,10 @@ class Link:
 
                     elif packet.context == RNS.Packet.KEEPALIVE:
                         if not self.initiator and packet.data == bytes([0xFF]):
-                            keepalive_packet = RNS.Packet(self, bytes([0xFE]), context=RNS.Packet.KEEPALIVE)
-                            keepalive_packet.send()
-                            self.had_outbound(is_keepalive = True)
+                            if time.time() >= self.last_outbound + self.keepalive:
+                                keepalive_packet = RNS.Packet(self, bytes([0xFE]), context=RNS.Packet.KEEPALIVE)
+                                keepalive_packet.send()
+                                self.had_outbound(is_keepalive = True)
 
 
                     # TODO: find the most efficient way to allow multiple
@@ -1131,8 +1284,6 @@ class Link:
                                 def job(resource=resource): resource.validate_proof(packet.data)
                                 threading.Thread(target=job, daemon=True).start()
                                 self.__update_phy_stats(packet, query_shared=True)
-
-        self.watchdog_lock = False
 
     def encrypt(self, plaintext):
         try:
@@ -1276,7 +1427,7 @@ class Link:
         if len(self.outgoing_resources) > 0: return False
         else:                                return True
 
-    def __str__(self): return RNS.prettyhexrep(self.link_id)
+    def __str__(self): return RNS.prettyhexrep(self.link_id) if self.link_id else "<pending link>"
 
 
 class RequestReceipt():
@@ -1292,7 +1443,9 @@ class RequestReceipt():
     RECEIVING = 0x03
     READY     = 0x04
 
-    def __init__(self, link, packet_receipt = None, resource = None, response_callback = None, failed_callback = None, progress_callback = None, timeout = None, request_size = None):
+    def __init__(self, link, packet_receipt=None, resource=None, response_callback=None, failed_callback=None,
+                 progress_callback=None, timeout=None, request_size=None, max_response_size=None):
+
         self.packet_receipt = packet_receipt
         self.resource = resource
         self.started_at = None
@@ -1319,6 +1472,7 @@ class RequestReceipt():
         self.progress               = 0
         self.concluded_at           = None
         self.response_concluded_at  = None
+        self.max_response_size      = max_response_size
 
         if timeout != None:
             self.timeout        = timeout
@@ -1349,8 +1503,7 @@ class RequestReceipt():
             self.link.pending_requests.remove(self)
 
             if self.callbacks.failed != None:
-                try:
-                    self.callbacks.failed(self)
+                try: self.callbacks.failed(self)
                 except Exception as e:
                     RNS.log("Error while executing request failed callback from "+str(self)+". The contained exception was: "+str(e), RNS.LOG_ERROR)
 
@@ -1364,7 +1517,17 @@ class RequestReceipt():
             time.sleep(0.1)
 
     def request_timed_out(self, packet_receipt):
-        if self in self.link.pending_requests and self.status == RequestReceipt.DELIVERED:
+        if self in self.link.pending_requests and self.status in [RequestReceipt.DELIVERED, RequestReceipt.SENT]:
+            self.status = RequestReceipt.FAILED
+            self.concluded_at = time.time()
+            self.link.pending_requests.remove(self)
+
+            if self.callbacks.failed != None:
+                try: self.callbacks.failed(self)
+                except Exception as e: RNS.log("Error while executing request timed out callback from "+str(self)+". The contained exception was: "+str(e), RNS.LOG_ERROR)
+
+    def response_rejected(self):
+        if self in self.link.pending_requests and self.status in [RequestReceipt.DELIVERED, RequestReceipt.SENT]:
             self.status = RequestReceipt.FAILED
             self.concluded_at = time.time()
             self.link.pending_requests.remove(self)

@@ -1,6 +1,6 @@
 # Reticulum License
 #
-# Copyright (c) 2016-2025 Mark Qvist
+# Copyright (c) 2016-2026 Mark Qvist
 #
 # Permission is hereby granted, free of charge, to any person obtaining a copy
 # of this software and associated documentation files (the "Software"), to deal
@@ -126,6 +126,8 @@ class TCPClientInterface(Interface):
         self.writing          = False
         self.online           = False
         self.detached         = False
+        self.tunnels_allowed  = True
+        self.lossless_medium  = True
         self.kiss_framing     = kiss_framing
         self.i2p_tunneled     = i2p_tunneled
         self.mode             = RNS.Interfaces.Interface.Interface.MODE_FULL
@@ -158,13 +160,13 @@ class TCPClientInterface(Interface):
                 self.connect_timeout = connect_timeout
             else:
                 self.connect_timeout = TCPClientInterface.INITIAL_CONNECT_TIMEOUT
-            
-            if TCPClientInterface.SYNCHRONOUS_START:
-                self.initial_connect()
-            else:
-                thread = threading.Thread(target=self.initial_connect)
-                thread.daemon = True
-                thread.start()
+
+    def final_init(self):
+        if TCPClientInterface.SYNCHRONOUS_START: self.initial_connect()
+        else:
+            thread = threading.Thread(target=self.initial_connect)
+            thread.daemon = True
+            thread.start()
             
     def initial_connect(self):
         if not self.connect(initial=True):
@@ -175,8 +177,6 @@ class TCPClientInterface(Interface):
             thread = threading.Thread(target=self.read_loop)
             thread.daemon = True
             thread.start()
-            if not self.kiss_framing:
-                self.wants_tunnel = True
 
     def set_timeouts_linux(self):
         if not self.i2p_tunneled:
@@ -208,6 +208,7 @@ class TCPClientInterface(Interface):
         
     def detach(self):
         self.online = False
+        self.detached = True
         if self.socket != None:
             if hasattr(self.socket, "close"):
                 if callable(self.socket.close):
@@ -227,6 +228,20 @@ class TCPClientInterface(Interface):
 
                     self.socket = None
 
+    def early_synthesis(self, packet):
+        if not self.detached:
+            if not packet.packed: packet.pack()
+            if self.ifac_identity: raw = RNS.Transport.handle_outgoing_ifac(self, packet.raw);
+            else:                  raw = packet.raw
+
+            if self.kiss_framing: frame = bytes([KISS.FEND])+bytes([KISS.CMD_DATA])+KISS.escape(raw)+bytes([KISS.FEND])
+            else:                 frame = bytes([HDLC.FLAG])+HDLC.escape(raw)+bytes([HDLC.FLAG])
+
+            self.socket.sendall(frame)
+            self.txb += len(frame)
+            if hasattr(self, "parent_interface") and self.parent_interface != None:
+                self.parent_interface.txb += len(frame)
+
     def connect(self, initial=False):
         try:
             if initial:
@@ -241,6 +256,13 @@ class TCPClientInterface(Interface):
             self.socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             self.socket.connect(target_address)
             self.socket.settimeout(None)
+
+            if not self.kiss_framing:
+                self.wants_tunnel = True
+                self.remote_transport = None
+                self.synthesis_received = False
+                RNS.Transport.synthesize_tunnel(self)
+
             self.online  = True
 
             if initial:
@@ -272,7 +294,7 @@ class TCPClientInterface(Interface):
             if not self.reconnecting:
                 self.reconnecting = True
                 attempts = 0
-                while not self.online:
+                while not self.online and not self.detached:
                     time.sleep(TCPClientInterface.RECONNECT_WAIT)
                     attempts += 1
 
@@ -281,9 +303,7 @@ class TCPClientInterface(Interface):
                         self.teardown()
                         break
 
-                    try:
-                        self.connect()
-
+                    try: self.connect()
                     except Exception as e:
                         RNS.log("Connection attempt for "+str(self)+" failed: "+str(e), RNS.LOG_DEBUG)
 
@@ -294,19 +314,14 @@ class TCPClientInterface(Interface):
                 thread = threading.Thread(target=self.read_loop)
                 thread.daemon = True
                 thread.start()
-                if not self.kiss_framing:
-                    RNS.Transport.synthesize_tunnel(self)
 
         else:
             RNS.log("Attempt to reconnect on a non-initiator TCP interface. This should not happen.", RNS.LOG_ERROR)
             raise IOError("Attempt to reconnect on a non-initiator TCP interface")
 
     def process_incoming(self, data):
+        if not data: return
         if self.online and not self.detached:
-            self.rxb += len(data)
-            if hasattr(self, "parent_interface") and self.parent_interface != None:
-                self.parent_interface.rxb += len(data)
-                        
             self.owner.inbound(data, self)
 
     def process_outgoing(self, data):
@@ -426,7 +441,7 @@ class TCPClientInterface(Interface):
             self.online = False
             RNS.log("An interface error occurred for "+str(self)+", the contained exception was: "+str(e), RNS.LOG_WARNING)
 
-            if self.initiator:
+            if self.initiator and not self.detached:
                 RNS.log("Attempting to reconnect...", RNS.LOG_WARNING)
                 self.reconnect()
             else:
@@ -452,12 +467,9 @@ class TCPClientInterface(Interface):
         if not self.initiator:
             RNS.Transport.remove_interface(self)
 
-
     def __str__(self):
-        if ":" in self.target_ip:
-            ip_str = f"[{self.target_ip}]"
-        else:
-            ip_str = f"{self.target_ip}"
+        if ":" in self.target_ip: ip_str = f"[{self.target_ip}]"
+        else:                     ip_str = f"{self.target_ip}"
 
         return "TCPInterface["+str(self.name)+"/"+ip_str+":"+str(self.target_port)+"]"
 
@@ -534,6 +546,8 @@ class TCPServerInterface(Interface):
         self.OUT = False
         self.name = name
         self.detached = False
+        self.tunnels_allowed = True
+        self.lossless_medium = True
 
         self.i2p_tunneled = i2p_tunneled
         self.mode         = RNS.Interfaces.Interface.Interface.MODE_FULL
@@ -606,6 +620,9 @@ class TCPServerInterface(Interface):
         spawned_interface.ic_pr_burst_freq_new = self.ic_pr_burst_freq_new
         spawned_interface.ic_pr_burst_freq = self.ic_pr_burst_freq
 
+        spawned_interface._destination_cost = self._destination_cost
+        spawned_interface._pr_cost = self._pr_cost
+
         spawned_interface.target_ip = handler.client_address[0]
         spawned_interface.target_port = str(handler.client_address[1])
         spawned_interface.parent_interface = self
@@ -636,6 +653,12 @@ class TCPServerInterface(Interface):
         spawned_interface.announce_rate_grace = self.announce_rate_grace
         spawned_interface.announce_rate_penalty = self.announce_rate_penalty
         spawned_interface.mode = self.mode
+        spawned_interface.gravity = self.gravity
+        spawned_interface.hop_limiter = self.hop_limiter
+        spawned_interface.recursive_prs = self.recursive_prs
+        spawned_interface.announces_from_internal = self.announces_from_internal
+        spawned_interface.announces_to_internal = self.announces_to_internal
+        spawned_interface.announce_cap = self.announce_cap
         spawned_interface.HW_MTU = self.HW_MTU
         spawned_interface.online = True
         RNS.log("Spawned new TCPClient Interface: "+str(spawned_interface), RNS.LOG_VERBOSE)
@@ -645,17 +668,25 @@ class TCPServerInterface(Interface):
         self.spawned_interfaces.append(spawned_interface)
         spawned_interface.read_loop()
 
-    def received_announce(self, from_spawned=False):
-        if from_spawned: self.ia_freq_deque.append(time.time())
+    def received_announce(self, size=0, from_spawned=False):
+        if from_spawned:
+            self.ia_freq_deque.append(time.time())
+            self.arxb += size
 
-    def sent_announce(self, from_spawned=False):
-        if from_spawned: self.oa_freq_deque.append(time.time())
+    def sent_announce(self, size=0, from_spawned=False):
+        if from_spawned:
+            self.oa_freq_deque.append(time.time())
+            self.atxb += size
 
-    def received_path_request(self, from_spawned=False):
-        if from_spawned: self.ip_freq_deque.append(time.time())
+    def received_path_request(self, size=0, from_spawned=False):
+        if from_spawned:
+            self.ip_freq_deque.append(time.time())
+            self.prxb += size
 
-    def sent_path_request(self, from_spawned=False):
-        if from_spawned: self.op_freq_deque.append(time.time())
+    def sent_path_request(self, size=0, from_spawned=False):
+        if from_spawned:
+            self.op_freq_deque.append(time.time())
+            self.ptxb += size
 
     def process_outgoing(self, data):
         pass
@@ -677,10 +708,8 @@ class TCPServerInterface(Interface):
 
 
     def __str__(self):
-        if ":" in self.bind_ip:
-            ip_str = f"[{self.bind_ip}]"
-        else:
-            ip_str = f"{self.bind_ip}"
+        if ":" in self.bind_ip: ip_str = f"[{self.bind_ip}]"
+        else:                   ip_str = f"{self.bind_ip}"
 
         return "TCPServerInterface["+self.name+"/"+ip_str+":"+str(self.bind_port)+"]"
 

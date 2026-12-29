@@ -2,7 +2,7 @@
 
 # Reticulum License
 #
-# Copyright (c) 2016-2025 Mark Qvist
+# Copyright (c) 2016-2026 Mark Qvist
 #
 # Permission is hereby granted, free of charge, to any person obtaining a copy
 # of this software and associated documentation files (the "Software"), to deal
@@ -122,6 +122,7 @@ share_instance = yes
 
 instance_name = default
 
+
 # Some platforms don't support domain sockets, and if that
 # is the case, you can isolate different instances by
 # specifying a unique set of ports for each:
@@ -173,6 +174,12 @@ instance_name = default
 # network_identity = ~/.reticulum/storage/identity/network
 
 
+# It is possible to configure the global default interface
+# gravity. This value will be used if an interface does
+# not have a specific gravity value in its configuration.
+
+# default_gravity = 0
+
 # You can configure whether Reticulum should discover
 # available interfaces from other Transport Instances over
 # the network. If this option is enabled, Reticulum will
@@ -209,6 +216,14 @@ instance_name = default
 # required_discovery_value = 14
 
 
+# You can disable allowing interfaces to be attached, de-
+# tached or reloaded via rnstatus, for example if running
+# on a shared system where users with normal RPC access
+# should not be allowed to control interface states.
+
+# enable_interface_management = no
+
+
 # You can configure Reticulum to panic and forcibly close
 # if an unrecoverable interface error occurs, such as the
 # hardware device for an interface disappearing. This is
@@ -216,6 +231,25 @@ instance_name = default
 # This behaviour is disabled by default.
 
 # panic_on_interface_error = no
+
+# You can specify which mode discovered interfaces should
+# be created with when auto-connecting.
+
+# autoconnect_interface_mode = gw
+
+
+# It is possible to allow announces from auto-connected
+# interfaces to propagate announces to internal-mode
+# interfaces, even if the auto-connected interface's mode
+# would normally not allow for this.
+
+# autoconnect_announces_to_internal = yes
+
+
+# You can configure the gravity for discovered interfaces
+# that are auto-connected.
+
+# autoconnect_interface_gravity = 0
 
 
 # When Transport is enabled, it is possible to allow the
@@ -256,12 +290,87 @@ instance_name = default
 # blackhole_update_interval = 60
 
 
+# You can enable a hop limiter, that will drop all packets
+# exceeding the specified maximum hop count.
+
+# hop_limiter = 16
+
+
 # When not running as a transport node, it is possible to
 # force the use of the same, static transport identity
 # for every instance start. Defaults to using a new identity
 # at every instance start, if transport is disabled.
 
 # static_transport_identity = no
+
+[stamps]
+# This section configures stamping behaviour and defaults.
+# In most cases, you do not need to change this, but on
+# constrained systems especially, tuning these parameters
+# can be very beneficial
+
+# During the 1.6.x phased transition to network stamp usage,
+# it is possible to enable early opt-in on stamp generation
+# and enforcement. RNS 1.6.0 includes all the required stamp
+# generation and verification functionality, and actively
+# validates stamps, while leaving generation, emission and
+# enforcement disabled by default for destinations and PRs.
+# Link requests will be stamped already from 1.6.0 if a cost
+# has been announced by the destination. Version 1.6.1 will
+# enable generation and emission by default, and version
+# 1.6.2 will finally activate enforcement. Any of these
+# options can be enabled early by configuration:
+
+# stamp_destinations = yes
+# stamp_prs = yes
+# enforce_stamps = yes
+
+
+# The default required stamp cost for an announce, and its
+# destination to be considered valid. This applies both to
+# announces received directly, and transported by this node,
+# if transport is enabled. Any announced destination not
+# meeting the cost will be ignored.
+
+# destination_cost = 23.5
+
+
+# The default value this instance will target when generating
+# new destination stamps. An application may set a higher
+# target, but applications requesting a lower value than the
+# default will always generate at least the default value.
+# Destination stamps are cached and reused, so a one-time
+# high-value generation is usually a good idea.
+
+# destination_value = 25.0
+
+
+# The default required path request stamp cost. Path requests
+# that do not meet the requirement are ignored.
+
+# pr_cost = 15.8
+
+
+# The default target value of path request stamps generated
+# by this instance.
+
+# pr_value = 15.8
+
+
+# The default link request stamp cost to use, if one has not
+# been announced by the destination the link is established
+# to, or if it is unknown. In practice, all destinations will
+# include their required link cost in each announce, and this
+# option is rarely necessary.
+
+# lr_cost = 12.5
+
+
+# The maximum amount of time to spend attempting to generate
+# a link request and path request stamps, in seconds.
+
+# lr_stamp_timeout = 15
+# pr_stamp_timeout = 15
 
 
 [logging]

@@ -11,6 +11,8 @@ RNS/Packet.py
 RNS/Resolver.py
 RNS/Resource.py
 RNS/Reticulum.py
+RNS/Stamps.py
+RNS/Storage.py
 RNS/Transport.py
 RNS/__init__.py
 RNS/_version.py
@@ -54,6 +56,8 @@ RNS/Interfaces/Android/KISSInterface.py
 RNS/Interfaces/Android/RNodeInterface.py
 RNS/Interfaces/Android/SerialInterface.py
 RNS/Interfaces/Android/__init__.py
+RNS/Interfaces/util/HDLC.py
+RNS/Interfaces/util/TransmitBuffer.py
 RNS/Interfaces/util/__init__.py
 RNS/Interfaces/util/netinfo.py
 RNS/Utilities/__init__.py
@@ -72,6 +76,7 @@ RNS/Utilities/rngit/client.py
 RNS/Utilities/rngit/commitsigs.py
 RNS/Utilities/rngit/highlight.py
 RNS/Utilities/rngit/main.py
+RNS/Utilities/rngit/media.py
 RNS/Utilities/rngit/pages.py
 RNS/Utilities/rngit/server.py
 RNS/Utilities/rngit/util.py
