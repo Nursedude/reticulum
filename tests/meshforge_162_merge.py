@@ -30,6 +30,12 @@ def gone(pid, secs=8):
     return False
 
 
+def state(pid):
+    try:
+        with open(f"/proc/{pid}/stat") as f: return f.read().rsplit(")", 1)[1].split()[0]
+    except (FileNotFoundError, ProcessLookupError): return None
+
+
 HOST = """
 import sys, time, RNS
 r = RNS.Reticulum(configdir=sys.argv[1])
@@ -50,6 +56,12 @@ class StampWorkerLifeTest(unittest.TestCase):
             f.write(f"[reticulum]\n  share_instance = Yes\n  instance_name = {name}\n  enable_transport = Yes\n"
                     "[stamps]\n  destination_value = 60\n[logging]\n  loglevel = 1\n[interfaces]\n")
         p = subprocess.Popen([sys.executable, "-", d], stdin=subprocess.PIPE, start_new_session=True)
+
+        def reap():     # value 60 never finishes: a failed assert must not leave it burning
+            try: os.killpg(p.pid, signal.SIGKILL)
+            except ProcessLookupError: pass
+            p.wait(10)
+        self.addCleanup(reap)
         p.stdin.write(HOST.encode()); p.stdin.close()
 
         def workers():
@@ -57,10 +69,15 @@ class StampWorkerLifeTest(unittest.TestCase):
             for t in os.listdir(f"/proc/{p.pid}/task"):
                 with open(f"/proc/{p.pid}/task/{t}/children") as f: main += f.read().split()
             return sorted({int(x) for x in main})
-        end = time.time() + 20
+        end = time.time() + 60
         while time.time() < end and len(workers()) < os.cpu_count(): time.sleep(0.1)
         kids = workers()
         self.assertGreaterEqual(len(kids), os.cpu_count(), "no stamp workers: this test proves nothing")
+        if sig == signal.SIGTERM:           # default signals: one worker dies on its own
+            os.kill(kids[0], signal.SIGTERM)
+            end = time.time() + 5
+            while time.time() < end and state(kids[0]) not in ("Z", None): time.sleep(0.05)
+            self.assertIn(state(kids[0]), ("Z", None), "a worker ignored SIGTERM")
         os.kill(p.pid, sig)                 # the host only, not the group
         p.wait(10)
         self.assertEqual([k for k in kids if not gone(k, 3)], [], "workers outlived the host")
@@ -74,8 +91,14 @@ class StampWorkerLifeTest(unittest.TestCase):
     def test_all_workers_dead_is_an_error_not_a_hang(self):
         import multiprocessing
         from RNS import Stamps
-        with self.assertRaises(RuntimeError):
-            Stamps._await_worker_result(multiprocessing.Queue(1), [mock.Mock(is_alive=lambda: False)])
+        import threading
+        got = []
+
+        def call():
+            try: Stamps._await_worker_result(multiprocessing.Queue(1), [mock.Mock(is_alive=lambda: False)])
+            except RuntimeError as e: got.append(e)
+        t = threading.Thread(target=call, daemon=True); t.start(); t.join(5)
+        self.assertTrue(got, "waited forever for dead workers")
 
 
 class StampQueueTest(unittest.TestCase):
@@ -92,6 +115,13 @@ class StampQueueTest(unittest.TestCase):
             time.sleep(0.3)
             T.enqueue_stamped_pr(b"p" * 16)
             self.assertTrue(sent.wait(3), "path request waited behind an announce stamp")
+            for i in range(60): T.enqueue_stamped_announce(dest, path_response=True, tag=bytes([i]))
+            other = mock.Mock(hash=b"o" * 16, stamp=None)
+            T.enqueue_stamped_announce(other)
+            hold.set()
+            end = time.time() + 5
+            while time.time() < end and not other._announce.called: time.sleep(0.05)
+            self.assertTrue(other._announce.called, "path responses crowded out another first announce")
 
 
 class LogFallbackTest(unittest.TestCase):

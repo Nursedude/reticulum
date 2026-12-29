@@ -1557,7 +1557,11 @@ class Transport:
         # A path response for a destination with no stamp yet waits for that
         # stamp: it must not wait on the path request thread.
         priority = Transport.STAMP_PR_PRIORITY if path_response and destination.stamp != None else Transport.STAMP_DST_PRIORITY
-        key      = None if path_response else destination.hash
+        # Waiting path responses keep one slot per destination and interface, so a
+        # burst of requests cannot fill the queue and drop another first announce.
+        if not path_response:                                key = destination.hash
+        elif priority == Transport.STAMP_DST_PRIORITY:       key = (destination.hash, attached_interface)
+        else:                                                key = None
 
         try: Transport.stamp_queues.put(priority, key, ("announce", destination, app_data, path_response, attached_interface, tag))
         except Full:
