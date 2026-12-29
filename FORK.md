@@ -7,11 +7,12 @@ measurement and decision is in [`FORK_HISTORY.md`](FORK_HISTORY.md).
 
 ## Now
 
-- **Shipped:** `1.3.9+mf.0`, tag `e915dcf4` on branch `meshforge`, rolled to the MeshForge
-  fleet 2026-10-27. Base is upstream `1.3.9`, taken from the PyPI sdist because upstream
-  publishes off-GitHub.
-- **Next:** `1.3.9+mf.1` (packet-hashlist persist cadence, below), cut 2026-12-13, not yet
-  canaried or rolled.
+- **Shipped:** `1.3.9+mf.1`, on branch `meshforge`, on the MeshForge fleet.
+- **Next:** `1.6.2+mf.0`, on branch `bic4`. Not tagged, not canaried, not rolled. Base is
+  upstream `1.6.2`, taken from the PyPI sdist because upstream publishes off-GitHub.
+- **Why it matters:** stock `1.6.2` does not hear announces from `1.3.9+mf.1`, and direct
+  messages between the two fail. `1.6.2+mf.0` works both ways with stock `1.6.2`, stock
+  `1.6.1` and our `1.3.9+mf.1` (loopback, one pass per pair, 2026-12-29).
 - **Branches:** `meshforge` is the shipped line. `pipe-arc-paused` holds a paused, unreleased
   PipeInterface arc (`mf.6`–`mf.10`) that no shipped tag after `mf.5` contains. `master` is
   upstream's `1.2.5` base.
@@ -38,32 +39,69 @@ at the source.
   - MeshForge and MeshAnchor (GPL-3.0) combine with this fork under a GPL §7 additional
     permission (their `LICENSE-EXCEPTION.md`).
 
-## Changes in `1.3.9+mf.0` — what / why / our solution
+## Changes new in `1.6.2+mf.0`: what / why / our solution
 
 | Change | What broke | Our solution |
 |---|---|---|
-| Bounded RPC receive (#72) | A wedged rnsd hung every client: the RPC client used a bare blocking `recv` | Poll-then-receive `_rpc_recv`, used by all 21 client receive sites |
-| Logging fallback | `log()`'s write-failure fallback re-entered its own lock | Plain `Lock`; the fallback re-logs after releasing it (an `RLock` flaked transfers) |
-| `mf.1` AutoInterface | rnsd exited 255 when started inside the IPv6 DAD window (link-local still `tentative`) | The interface no longer re-binds an unusable address unguarded |
-| `mf.2` `interface_mode = gateway` | `KeyError('mode')` killed rnsd at startup | Read the key the stanza actually sets |
-| `mf.3` refused `require_shared_instance` | The refused client kept `@rns/<instance>` bound and became a squatter | Its local server interface releases the name on detach |
-| `mf.4` join-only retry | A refusal latched the singleton, so a retry failed and `get_instance()` returned a half-built object | Clear the latch on refusal; `MF_REQUIRE_SHARED_RETRYABLE` marks the behaviour |
-| `mf.5` external interface panic | A plugin calling `RNS.panic()` while loading took down rnsd and every interface | During plugin load, `panic()` raises `ExternalInterfacePanic`; only that interface is refused; its detach is bounded by `RNS_DETACH_TIMEOUT` |
-| `mf.11` RPC name on teardown | A process that outlived its teardown kept `@rns/<instance>/rpc`, and the next host died with `EADDRINUSE` | `exit_handler()` releases the RPC listener too (`shutdown()` before `close()`) |
-| Upstream `1.3.9` | The rnsh "critical security update": an auth bypass allowing remote command execution in 1.3.8 | Adopted from the PyPI sdist; interop proven against stock 1.3.9, direct and over the public network |
+| Stamps sent, not required | Stock 1.6.2 drops every announce, path request and link request without a stamp, so a node older than 1.6.0 goes silent | We send stamps and check them, but accept traffic without one (`STAMPS_ENFORCED = False`, `LR_STAMPS_ENFORCED = False`). `enforce_stamps = yes` under `[stamps]` turns the requirement on |
+| Stamp workers end with their host | Workers forked from the stamp thread ignored SIGTERM, outlived rnsd and kept both `@rns` names bound. Stock 1.6.2 has this too | Workers use default signals and exit when their parent is gone; the host stops waiting when all workers are dead |
+| One stamp thread per queue | A first announce stamp, minutes on a small Pi, held back every path request | Path requests and announces each have a thread. Waiting path responses keep one slot per destination and interface |
+| Failed RPC raises | 1.6 returns an empty value when rnsd does not answer, so a stuck rnsd reads as an empty table | `get_interface_stats`, `get_path_table` and `get_rate_table` raise |
 
-## Changes in `1.3.9+mf.1` — what / why / our solution
+## Changes carried from earlier versions
 
 | Change | What broke | Our solution |
 |---|---|---|
-| Packet-hashlist persist cadence | Every shared-instance client disconnect (at most every 5 min) rewrote the whole `packet_hashlist`, up to ~17 MB. Measured by strace on a busy transport node: 15.8 MB × 2 per 10 min ≈ 4.35 GB/day, about a third of its SD-card writes | The client-disconnect persist writes the hashlist at most hourly (`GRACIOUS_HASHLIST_PERSIST_INTERVAL`), stamped only on a real save; path/tunnel tables and identities still every 5 min. The 12 h job and shutdown always attempt it; shutdown waits at most `EXIT_PERSIST_LOCK_TIMEOUT` (5 s) for an in-flight persist instead of returning early |
+| Bounded local connect (#68) | A stuck rnsd that accepts nothing hung the connecting thread | `CONNECT_TIMEOUT`, 5 s |
+| Bounded RPC receive (#72) | A stuck rnsd hung every client: the RPC client used a bare blocking `recv` | `_rpc_recv` polls first (`RPC_TIMEOUT`, 8 s) at every client receive site |
+| Exit on host loss (#69) | An rnsd that lost the race for `@rns` stayed a client of a dead host forever | Opt-in `RNS_EXIT_ON_HOST_LOSS=1`: exit 75 when no listener remains, so systemd restarts it |
+| Shutdown off signal context, bounded detach | A SIGTERM could deadlock on the log lock, or hang on one interface | Teardown runs in its own thread, limited by `RNS_DETACH_TIMEOUT` (5 s) |
+| AutoInterface at boot | rnsd exited 255 when started while the IPv6 link-local address was still `tentative` | Retry the bind for up to 10 s; undo a half-adopted interface |
+| `interface_mode = gateway` | `KeyError('mode')` stopped rnsd at startup | Read the key the stanza sets |
+| `require_shared_instance` | A refused client kept `@rns/<instance>` bound, and a retry in the same process failed | Join-only never binds the name; a refusal clears the singleton (`MF_REQUIRE_SHARED_RETRYABLE`) |
+| External interface panic | A plugin calling `RNS.panic()` or `sys.exit()` while loading took down rnsd | Only that interface is refused; its detach is bounded |
+| RPC name on teardown | A process that outlived its teardown kept `@rns/<instance>/rpc`, and the next host died with `EADDRINUSE` | Teardown releases the RPC listener first |
+| Packet hashlist writes | Every client disconnect rewrote the whole list, about 4.35 GB/day of SD writes on a busy node | On a client disconnect it is written at most hourly; the 12 h job and shutdown always attempt it |
 
-Trade-off: an unclean kill can lose up to ~1 h of duplicate-detection state (was ~5 min on a
-busy node); on a quiet node the hashlist can be ~13 h old. Local state only; no wire,
-crypto or receive-behaviour change. Test: `tests/meshforge_hashlist_gracious_persist.py`
-(20 tests, real saves into a temp dir included). Reviews: three non-author rounds run by
-executing the code; r1 and r2 found defects (folded), r3 clean. All 15 `meshforge_*` files
-rc=0; `tests.all` ran 36, OK (skipped=1).
+Dropped: our `log()` lock patch, because upstream now uses an `RLock`. Upstream's fallback for
+a failed log write is kept.
+
+Trade-off of the hashlist change: an unclean kill can lose about 1 h of duplicate-detection
+state (about 13 h on a quiet node). Local state only.
+
+## Before you upgrade from `1.3.9`
+
+- **Back up the storage directory first.** 1.6 renames `known_destinations` to `.imported`
+  and deletes the ratchet files. Going back without a backup loses the address book.
+- **A node is not heard until its first stamp is ready.** One stamp per destination, saved in
+  `storage/stamps`. Calculated from a measured hash rate: mean 2 min, 95 % within 7 min on a
+  Pi with 4 cores.
+- **The packet hashlist starts empty** (new file format).
+- **Upgrade every relay.** A `1.3.9` node behind an upgraded relay is still not heard by stock
+  1.6.2, because its announces carry no stamp.
+
+## Known limits
+
+- The receive bound starts after the RPC handshake. An rnsd stopped with SIGSTOP still blocks
+  `get_rpc_client()`. Older than this merge.
+- `rnpath -t` and `-r` print a traceback when rnsd does not answer.
+- Nodes older than 1.6 see 18 extra bytes after an announce's app data, so names can show a
+  garbage tail. Stock 1.6 nodes cause the same.
+- With LXMF, a direct message to a vanished peer failed after 33 s, against 45 s on stock
+  (one run). Not tested over slow LoRa.
+
+## Evidence for `1.6.2+mf.0` (2026-12-29)
+
+- Loopback, direct and opportunistic, both ways, one pass per pair: the three versions above,
+  through an old and a new relay, and through shared instances. Control: `1.3.9+mf.1` with
+  stock 1.6.2 fails.
+- Real NomadNet 1.5.2 on stock 1.6.2: messages arrive and a reply comes back (one run each).
+- All 16 `tests/meshforge_*` files pass; upstream's 1.6.2 tests pass in a network namespace.
+  `test_03a_packets` loses packets in about 3 of 16 runs, on upstream's source too.
+- Two non-author reviews by running the code: r1 found three faults, fixed; r2 confirmed those
+  fixes and found two small ones, fixed in `f396eb94`. That last fix has had no second reader.
+- **Not tested:** Python 3.14, stopping under a real systemd unit, a stamp at Pi speed, RNode
+  or TCP links, the public network.
 
 ## Adopting a new upstream release
 

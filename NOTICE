@@ -9,10 +9,15 @@ notice are preserved in LICENSE.
 Modifications by the MeshForge project (Nursedude):
 
   - Forked at upstream tag 1.2.5 (commit e8d161c0d50cc0416c98dcd1cee44807e7c52df1).
+  - Current upstream base: 1.6.2, from the PyPI source distribution. The
+    tests/ files that are not named meshforge_* are upstream's, from its
+    GitHub mirror (commit 88bbf939).
   - Version metadata carries a PEP 440 local marker (`+mf.N`) to distinguish
     this fork from stock releases.
   - See FORK.md for rationale and the wire-compatibility invariant. Per-change
     detail is in the git history of the `meshforge` branch.
 
 No changes have been made to the cryptographic primitives or the on-wire
-protocol format; this fork remains interoperable with stock Reticulum nodes.
+protocol format; this fork remains interoperable with stock Reticulum nodes. Announce, path
+request and link stamps are sent as upstream 1.6.2 does, but not required from
+others (see FORK.md).
