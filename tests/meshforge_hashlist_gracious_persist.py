@@ -31,6 +31,7 @@ class MeshForgeHashlistGraciousPersistTest(unittest.TestCase):
         stubs = {
             (RNS.Transport, "save_path_table"): "path_table",
             (RNS.Transport, "save_tunnel_table"): "tunnel_table",
+            (RNS.Transport, "save_announce_rate_table"): "announce_rate_table",
             (RNS.Identity, "persist_data"): "identity",
         }
         for (owner, attr), tag in stubs.items():
@@ -47,6 +48,11 @@ class MeshForgeHashlistGraciousPersistTest(unittest.TestCase):
         self.addCleanup(p.stop)
         # set by Reticulum.__init__ in production; this object skips __init__
         p = mock.patch.object(RNS.Reticulum, "_Reticulum__transport_enabled", True, create=True)
+        p.start()
+        self.addCleanup(p.stop)
+
+        p = mock.patch.object(RNS.Transport, "owner", types.SimpleNamespace(
+            is_connected_to_shared_instance=False), create=True)
         p.start()
         self.addCleanup(p.stop)
 
@@ -199,6 +205,13 @@ class MeshForgeHashlistGraciousPersistTest(unittest.TestCase):
         self.assertIn("hashlist", self.saved)
 
 
+def _hashlist(n):
+    from RNS.Storage import PacketHashlist
+    h = PacketHashlist()
+    for i in range(n): h.add(bytes([i]) * 32)
+    return h
+
+
 class MeshForgeHashlistRealSaveTest(unittest.TestCase):
     """r2 F2: the REAL save_packet_hashlist + persist_data, into a temp dir.
     The stubbed class above cannot see the return-value seam; this one can."""
@@ -211,14 +224,15 @@ class MeshForgeHashlistRealSaveTest(unittest.TestCase):
                 (RNS.Reticulum, "storagepath", self.dir),
                 (RNS.Reticulum, "_Reticulum__transport_enabled", True),
                 (RNS.Transport, "owner", types.SimpleNamespace(is_connected_to_shared_instance=False)),
-                (RNS.Transport, "packet_hashlist", {bytes([i]) * 32 for i in range(50)}),
+                (RNS.Transport, "packet_hashlist", _hashlist(50)),
                 (RNS.Transport, "saving_packet_hashlist", False)):
             p = mock.patch.object(owner, attr, val, create=True)
             p.start()
             self.addCleanup(p.stop)
-        self.counts = {"path": 0, "tunnel": 0, "identity": 0}
+        self.counts = {"path": 0, "tunnel": 0, "identity": 0, "rate": 0}
         for owner, attr, key in ((RNS.Transport, "save_path_table", "path"),
                                  (RNS.Transport, "save_tunnel_table", "tunnel"),
+                                 (RNS.Transport, "save_announce_rate_table", "rate"),
                                  (RNS.Identity, "persist_data", "identity")):
             p = mock.patch.object(owner, attr,
                                   side_effect=lambda *a, _k=key, **k: self.counts.__setitem__(_k, self.counts[_k] + 1))
@@ -227,7 +241,7 @@ class MeshForgeHashlistRealSaveTest(unittest.TestCase):
 
     def test_real_save_returns_true_and_writes_the_file(self):
         self.assertIs(RNS.Transport.save_packet_hashlist(), True)
-        self.assertGreater(os.path.getsize(os.path.join(self.dir, "packet_hashlist")), 0)
+        self.assertEqual(os.path.getsize(os.path.join(self.dir, "packet_hashlist.raw")), 50 * 32)
 
     def test_real_save_into_an_unwritable_place_returns_false(self):
         with mock.patch.object(RNS.Reticulum, "storagepath", os.path.join(self.dir, "no", "such")):
@@ -238,12 +252,14 @@ class MeshForgeHashlistRealSaveTest(unittest.TestCase):
                                types.SimpleNamespace(is_connected_to_shared_instance=True)):
             self.assertIsNone(RNS.Transport.save_packet_hashlist())
 
-    def test_non_transport_skip_still_clears_the_in_memory_set(self):
-        # r2 F4: receive behaviour identical to upstream on a non-transport host
+    def test_non_transport_skip_leaves_the_hashlist_alone(self):
+        # 1.6 no longer clears it on a non-transport host, and it is an object
+        # with swap(): replacing it by a set() (our 1.3.9 code) broke that.
         with mock.patch.object(RNS.Reticulum, "_Reticulum__transport_enabled", False):
             RNS.Transport.persist_data(include_hashlist=False)
-        self.assertEqual(len(RNS.Transport.packet_hashlist), 0)
-        self.assertFalse(os.path.exists(os.path.join(self.dir, "packet_hashlist")))
+        self.assertEqual(len(RNS.Transport.packet_hashlist), 50)
+        RNS.Transport.packet_hashlist.swap()
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "packet_hashlist.raw")))
 
     def test_thirteen_hours_of_disconnects_write_the_hashlist_hourly(self):
         # END state over simulated time with the real save: a client

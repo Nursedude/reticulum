@@ -33,6 +33,7 @@ def _addrs(ifname):
 class BindWhenReadyTest(unittest.TestCase):
     def setUp(self):
         self.iface = AutoInterface.__new__(AutoInterface)
+        self.iface.name = "t"    # 1.6: __str__ reads it
         self.sleeps = mock.patch("RNS.Interfaces.AutoInterface.time.sleep").start()
         self.addCleanup(mock.patch.stopall)
 

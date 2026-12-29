@@ -6,11 +6,8 @@
 # detach_interfaces() — which joins a worker that calls RNS.log() — directly in
 # signal context, deadlocking against that held lock (Part B).
 #
-# 1.3.8 re-port: Part A is now cured STRUCTURALLY (the on-write-failure fallback
-# re-logs AFTER releasing logging_lock) rather than by widening the lock to an
-# RLock. A plain Lock avoids the per-acquire overhead an RLock adds on the hot
-# logging path — which flaked LOG_EXTREME resource-transfer tests during the
-# merge. The invariant under test is deadlock-freedom, not the lock type.
+# 1.6.2: upstream itself made logging_lock an RLock, which cures Part A, so the
+# fork no longer patches log(). The tests stay: they pin deadlock-freedom.
 import threading
 import time
 import unittest
@@ -22,21 +19,6 @@ from RNS.Reticulum import Reticulum
 
 class MeshForgeLogReentrancyTest(unittest.TestCase):
     # ---- Part A: log() must not self-deadlock on a write failure -----------
-    def test_logging_lock_is_plain_not_reentrant(self):
-        # The deadlock-freedom is structural (fallback re-logs outside the
-        # lock), so the lock is deliberately a plain, low-overhead Lock — NOT
-        # an RLock. Pin that: a same-thread second acquire must block/fail,
-        # proving we are not silently relying on reentrancy again.
-        self.assertEqual(type(RNS.logging_lock).__name__, "lock")
-        self.assertTrue(RNS.logging_lock.acquire(timeout=2))
-        try:
-            self.assertFalse(
-                RNS.logging_lock.acquire(blocking=False),
-                "logging_lock is reentrant again — the RLock overhead regressed",
-            )
-        finally:
-            RNS.logging_lock.release()
-
     def test_log_does_not_deadlock_on_logfile_write_failure(self):
         saved = (RNS.loglevel, RNS.logdest, RNS.logfile,
                  RNS._always_override_destination)

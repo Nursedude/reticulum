@@ -29,6 +29,8 @@
 # SOFTWARE.
 
 from RNS.Interfaces.Interface import Interface
+from RNS.Interfaces.util.TransmitBuffer import TransmitBuffer
+from RNS.Interfaces.util.HDLC import HDLC, ReceiveBuffer
 import threading
 import socket
 import select
@@ -37,22 +39,11 @@ import sys
 import os
 import RNS
 
-class HDLC():
-    FLAG              = 0x7E
-    ESC               = 0x7D
-    ESC_MASK          = 0x20
-
-    @staticmethod
-    def escape(data):
-        data = data.replace(bytes([HDLC.ESC]), bytes([HDLC.ESC, HDLC.ESC^HDLC.ESC_MASK]))
-        data = data.replace(bytes([HDLC.FLAG]), bytes([HDLC.ESC, HDLC.FLAG^HDLC.ESC_MASK]))
-        return data
-
 class BackboneInterface(Interface):
-    HW_MTU            = 1048576
-    BITRATE_GUESS     = 1_000_000_000
-    DEFAULT_IFAC_SIZE = 16
-    AUTOCONFIGURE_MTU = True
+    HW_MTU              = 1048576
+    BITRATE_GUESS       = 100_000_000
+    DEFAULT_IFAC_SIZE   = 16
+    AUTOCONFIGURE_MTU   = True
 
     BLOCK_FAST_FLAPPING = True
     FAST_FLAP_THRESHOLD = 20
@@ -61,12 +52,36 @@ class BackboneInterface(Interface):
     fast_flapping_lock  = threading.Lock()
     fast_flapping       = {}
 
+    CLIENT_LIMIT        = 500
+
+    DP_IC_HIGH_WM_PCT   = 90
+    DP_IC_MID_WM_PCT    = 68
+    DP_IC_LOW_WM_PCT    = 10
+    DP_IC_INTERVAL      = 0.250
+    DP_IC_TRIGGER       = 1.5
+    DP_IC_RCVBUF        = 32768
+    DP_IC_IF_HEADROOM   = 32
+    DP_IC_PENALTY       = 1.5
+    DP_EC_INTERVAL      = 1.0
+    DP_EC_MID_WM        = 128*1024
+    DP_EC_HIGH_WM       = 4*1024*1024
+    DP_EC_STALL_TICKS   = 3
+    DP_EC_MAX_ETA       = 10.0
+    DP_EC_RELEASE_ETA   = 5.0 # Gate release hysterisis
+    DP_EC_DEAD_TIME     = 12.0
+
     epoll = None
     listener_filenos = {}
     spawned_interface_filenos = {}
-    epoll = None
-    _job_active = False
-    _job_lock = threading.Lock()
+
+    _job_active     = False
+    _ic_job_active  = False
+    _ec_job_active  = False
+    _job_lock       = threading.Lock()
+    _ec_job_lock    = threading.Lock()
+    _ic_job_lock    = threading.Lock()
+    _dp_ic_lock     = threading.Lock()
+    _dp_ic_snapshot = 0
 
     @staticmethod
     def get_address_for_if(name, bind_port, prefer_ipv6=False):
@@ -122,6 +137,7 @@ class BackboneInterface(Interface):
         port           = int(c["port"]) if "port" in c else None
         bindip         = c["listen_ip"] if "listen_ip" in c else None
         bindport       = int(c["listen_port"]) if "listen_port" in c else None
+        client_limit   = int(c["client_limit"]) if "client_limit" in c else None
         prefer_ipv6    = c.as_bool("prefer_ipv6") if "prefer_ipv6" in c else False
         flap_block     = c.as_bool("block_fast_flapping") if "block_fast_flapping" in c else BackboneInterface.BLOCK_FAST_FLAPPING
         flap_threshold = c.as_float("fast_flapping_threshold") if "fast_flapping_threshold" in c else BackboneInterface.FAST_FLAP_THRESHOLD
@@ -139,6 +155,9 @@ class BackboneInterface(Interface):
         self.mode = RNS.Interfaces.Interface.Interface.MODE_FULL
         self.spawned_interfaces = []
         self.supports_discovery = True
+        self.tunnels_allowed = True
+        self.lossless_medium  = True
+        self.client_limit = client_limit or self.CLIENT_LIMIT
         self.block_fast_flapping = flap_block
         self.fast_flap_threshold = flap_threshold
         self.fast_flap_grace = flap_grace
@@ -169,13 +188,34 @@ class BackboneInterface(Interface):
         else:
             raise SystemError("Insufficient parameters to create listener")
 
+    __ic_burst_stats_throttle = 0.95
+    __last_ic_burst_count_check = 0
+    __last_ic_burst_count_state = 0
+    @property
+    def ic_burst_count(self):
+        if time.time() > self.__last_ic_burst_count_check + self.__ic_burst_stats_throttle:
+            self.__last_ic_burst_count_state = len([i.ic_burst_active for i in self.spawned_interfaces if i.ic_burst_active])
+            self.__last_ic_burst_count_check = time.time()
+
+        return self.__last_ic_burst_count_state
+
+    __last_ic_pr_burst_count_check = 0
+    __last_ic_pr_burst_count_state = 0
+    @property
+    def ic_pr_burst_count(self):
+        if time.time() > self.__last_ic_pr_burst_count_check + self.__ic_burst_stats_throttle:
+            self.__last_ic_pr_burst_count_state = len([i.ic_pr_burst_active for i in self.spawned_interfaces if i.ic_pr_burst_active])
+            self.__last_ic_pr_burst_count_check = time.time()
+
+        return self.__last_ic_pr_burst_count_state
 
     __last_ic_burst_check = 0
     __last_ic_burst_state = False
     @property
     def ic_burst_active(self):
-        if time.time() > self.__last_ic_burst_check + 2:
+        if time.time() > self.__last_ic_burst_check + self.__ic_burst_stats_throttle:
             self.__last_ic_burst_state = any(i.ic_burst_active for i in self.spawned_interfaces)
+            self.__last_ic_burst_check = time.time()
 
         return self.__last_ic_burst_state
 
@@ -186,9 +226,10 @@ class BackboneInterface(Interface):
     __ic_burst_activated       = 0
     @property
     def ic_burst_activated(self):
-        if time.time() > self.__ic_burst_activated_check + 2:
+        if time.time() > self.__ic_burst_activated_check + self.__ic_burst_stats_throttle:
             activated = [i.ic_burst_activated for i in self.spawned_interfaces if i.ic_burst_active]
             if activated: self.__ic_burst_activated = min(activated)
+            self.__ic_burst_activated_check = time.time()
 
         return self.__ic_burst_activated
 
@@ -200,8 +241,9 @@ class BackboneInterface(Interface):
     __last_ic_pr_burst_state = False
     @property
     def ic_pr_burst_active(self):
-        if time.time() > self.__last_ic_pr_burst_check + 2:
+        if time.time() > self.__last_ic_pr_burst_check + self.__ic_burst_stats_throttle:
             self.__last_ic_pr_burst_state = any(i.ic_pr_burst_active for i in self.spawned_interfaces)
+            self.__last_ic_pr_burst_check = time.time()
 
         return self.__last_ic_pr_burst_state
 
@@ -212,9 +254,10 @@ class BackboneInterface(Interface):
     __ic_pr_burst_activated       = 0
     @property
     def ic_pr_burst_activated(self):
-        if time.time() > self.__ic_pr_burst_activated_check + 2:
+        if time.time() > self.__ic_pr_burst_activated_check + self.__ic_burst_stats_throttle:
             activated = [i.ic_pr_burst_activated for i in self.spawned_interfaces if i.ic_pr_burst_active]
             if activated: self.__ic_pr_burst_activated = min(activated)
+            self.__ic_pr_burst_activated_check = time.time()
 
         return self.__ic_pr_burst_activated
 
@@ -223,7 +266,9 @@ class BackboneInterface(Interface):
 
     @staticmethod
     def start():
-        if not BackboneInterface._job_active: threading.Thread(target=BackboneInterface.__job, daemon=True).start()
+        if not BackboneInterface._job_active:    threading.Thread(target=BackboneInterface.__job, daemon=True).start()
+        if not BackboneInterface._ic_job_active: threading.Thread(target=BackboneInterface.__dp_ic_job, daemon=True).start()
+        if not BackboneInterface._ec_job_active: threading.Thread(target=BackboneInterface.__dp_ec_job, daemon=True).start()
 
     @staticmethod
     def ensure_epoll():
@@ -245,7 +290,7 @@ class BackboneInterface(Interface):
             server_socket.bind(bind_address)
         else: raise TypeError(f"Invalid socket type {socket_type} for {interface}")
 
-        server_socket.listen(1)
+        server_socket.listen(16)
         server_socket.setblocking(0)
         BackboneInterface.listener_filenos[server_socket.fileno()] = (interface, server_socket)
         BackboneInterface.epoll.register(server_socket.fileno(), select.EPOLLIN)
@@ -264,9 +309,9 @@ class BackboneInterface(Interface):
             RNS.log(f"Attempt to register invalid file descriptor {fileno}", RNS.LOG_WARNING)
             return
 
-        try: BackboneInterface.epoll.register(fileno, select.EPOLLIN)
+        try: BackboneInterface.epoll.register(fileno, select.EPOLLIN | select.EPOLLHUP)
         except Exception as e:
-            RNS.log(f"An error occurred while registering EPOLL_IN for file descriptor {fileno}: {e}", RNS.LOG_WARNING)
+            RNS.log(f"An error occurred while registering EPOLLIN for file descriptor {fileno}: {e}", RNS.LOG_WARNING)
 
     @staticmethod
     def deregister_fileno(fileno):
@@ -276,7 +321,9 @@ class BackboneInterface(Interface):
 
         try: BackboneInterface.epoll.unregister(fileno)
         except Exception as e:
-            RNS.log(f"An error occurred while deregistering file descriptor {fileno}: {e}", RNS.LOG_DEBUG)
+            if   str(e).endswith("No such file or directory"): pass
+            elif str(e).endswith("Bad file descriptor"):       pass
+            else: RNS.log(f"An error occurred while deregistering file descriptor {fileno}: {e}", RNS.LOG_DEBUG)
 
     @staticmethod
     def deregister_listeners():
@@ -293,12 +340,231 @@ class BackboneInterface(Interface):
         if interface.socket:
             fileno = interface.socket.fileno()
             if fileno in BackboneInterface.spawned_interface_filenos:
-                try: BackboneInterface.epoll.modify(fileno, select.EPOLLOUT)
+                try:
+                    events = select.EPOLLOUT | select.EPOLLHUP
+                    if not interface.dp_ingress_gated: events |= select.EPOLLIN
+                    BackboneInterface.epoll.modify(fileno, events)
                 except Exception as e:
                     if   str(e).endswith("No such file or directory"): pass
-                    elif str(e).endswith("Bad file descriptor"): pass
+                    elif str(e).endswith("Bad file descriptor"):       pass
                     else: RNS.log(f"Error occurred on {interface} while modifying socket EPOLL state: {e}", RNS.LOG_WARNING)
                     raise e
+
+    @staticmethod
+    def __throttle_ingress(interface, hold=None):
+        if interface.dp_ingress_gated: return False
+        try:
+            fileno = interface.socket.fileno()
+            if fileno in BackboneInterface.spawned_interface_filenos:
+                interface.dp_ingress_gated = True
+                interface.dp_ingress_tcount += 1
+                events = select.EPOLLHUP
+                if interface.transmit_buffer.sendable > 0: events |= select.EPOLLOUT
+                BackboneInterface.epoll.modify(fileno, events)
+                if hold: interface.dp_ingress_hold = time.time() + hold
+                RNS.log(f"Ingress throttled on {interface}", RNS.LOG_NOTICE) if RNS.sl(RNS.LOG_NOTICE) else None
+                return True
+
+        except Exception as e: RNS.log(f"Error throttling {interface}: {e}", RNS.LOG_DEBUG) if RNS.sl(RNS.LOG_DEBUG) else None
+        return False
+
+    @staticmethod
+    def __release_ingress(interface):
+        if not interface.dp_ingress_gated: return False
+        try:
+            fileno = interface.socket.fileno()
+            if fileno in BackboneInterface.spawned_interface_filenos:
+                events = select.EPOLLIN | select.EPOLLHUP
+                if interface.transmit_buffer.sendable > 0: events |= select.EPOLLOUT
+                BackboneInterface.epoll.modify(fileno, events)
+                interface.dp_ingress_gated = False
+                RNS.log(f"Released ingress throttle on {interface}", RNS.LOG_NOTICE) if RNS.sl(RNS.LOG_NOTICE) else None
+                return True
+
+        except Exception as e: RNS.log(f"Error releasing throttle on {interface}: {e}", RNS.LOG_DEBUG) if RNS.sl(RNS.LOG_DEBUG) else None
+        return False
+
+    @staticmethod
+    def _throttle_immediate(q_depth):
+        with BackboneInterface._dp_ic_lock:
+            st = time.time()
+            interfaces = list(BackboneInterface.spawned_interface_filenos.values())
+            producers = [iface for iface in interfaces if iface.dp_ingress_packets > 0]
+
+            if producers:
+                producers.sort(key=lambda p: p.dp_ingress_packets, reverse=True)
+                selected = producers[0]
+
+                now   = time.time()
+                span  = now - BackboneInterface._dp_ic_snapshot
+                total = sum(iface.dp_ingress_packets for iface in producers)
+                avail = sum(iface.dp_ingress_bytes for iface in interfaces) / span
+                share = selected.dp_ingress_packets / total
+                rate  = selected.dp_ingress_packets / span
+                speed = selected.dp_ingress_bytes   / span
+                data  = selected.dp_ingress_bytes
+                pkts  = selected.dp_ingress_packets
+                alloc = 1/((max(len(interfaces), BackboneInterface.DP_IC_IF_HEADROOM))*BackboneInterface.DP_IC_PENALTY)
+                hold = (avail/(avail*alloc))*span
+
+                if BackboneInterface.__throttle_ingress(selected, hold=hold):
+                    taken = time.time()-st
+                    if RNS.sl(RNS.LOG_DEBUG):
+                        RNS.log(f"Throttled producer with {pkts} packets at {RNS.prettysize(rate, suffix='pps')} / {RNS.prettyspeed(speed*8)}, {round(share*100.0, 2)}% ingress share", RNS.LOG_DEBUG)
+                        RNS.log(f"Available ingress budget {RNS.prettyspeed(avail*8)}, hard-allocated {round(alloc*100.0, 2)}% ({RNS.prettyspeed(avail*alloc*8)}), handled in {RNS.prettyshorttime(taken, compact=True, tight=True)}", RNS.LOG_DEBUG)
+                        RNS.log(f"Holding for {RNS.prettyshorttime(hold, compact=True, tight=True)}, throttling handled in {RNS.prettyshorttime(taken, compact=True, tight=True)} at depth {q_depth}", RNS.LOG_DEBUG)
+
+    @staticmethod
+    def _dp_ec_reset(interface):
+        interface._dp_ec_prev_sent  = 0
+        interface._dp_ec_zero_ticks = 0
+        interface._dp_ec_last_drain = time.time()
+        interface.transmit_buffer   = TransmitBuffer()
+        interface.tx_stalled        = False
+
+    @staticmethod
+    def _dp_ec_evaluate(interface, now):
+        tb = interface.transmit_buffer
+        drained = tb._tx_sent - interface._dp_ec_prev_sent
+        interface._dp_ec_prev_sent = tb._tx_sent
+
+        sendable = tb.sendable
+        buffered = len(tb)
+
+        if buffered == 0 or sendable == 0:
+            interface._dp_ec_zero_ticks = 0
+            interface._dp_ec_last_drain = now
+            interface.tx_stalled = False
+            return False
+
+        if now - interface._dp_ec_last_drain >= BackboneInterface.DP_EC_DEAD_TIME:
+            RNS.log(f"No egress control drain progress for {RNS.prettyshorttime(BackboneInterface.DP_EC_DEAD_TIME, compact=True)} on {interface}, tearing down", RNS.LOG_NOTICE)
+            try:
+                if hasattr(interface, "socket") and interface.socket:
+                    fileno = interface.socket.fileno()
+                    BackboneInterface.deregister_fileno(fileno)
+                    if fileno in BackboneInterface.spawned_interface_filenos: BackboneInterface.spawned_interface_filenos.pop(fileno)
+                    try: interface.socket.close()
+                    except Exception as e: RNS.log(f"Egress control could not close socket for {interface}: {e}", RNS.LOG_ERROR)
+            except Exception as e: RNS.log(f"Egress control cleanup error for {interface}: {e}", RNS.LOG_ERROR)
+
+            BackboneInterface._dp_ec_reset(interface)
+            interface.receive(b"")
+            return True
+
+        if drained > 0:
+            interface._dp_ec_last_drain = now
+            interface._dp_ec_zero_ticks = 0
+            drain_rate = drained / BackboneInterface.DP_EC_INTERVAL
+            clear_eta  = buffered / drain_rate if drain_rate > 0 else float("inf")
+
+            if buffered > BackboneInterface.DP_EC_MID_WM and clear_eta > BackboneInterface.DP_EC_MAX_ETA:
+                if not interface.tx_stalled: RNS.log(f"Egress control drain ETA of {RNS.prettyshorttime(clear_eta, compact=True)} exceeds maximum on {interface}, gating outbound", RNS.LOG_DEBUG) if RNS.sl(RNS.LOG_DEBUG) else None
+                interface.tx_stalled = True
+
+            elif clear_eta < BackboneInterface.DP_EC_RELEASE_ETA or buffered <= BackboneInterface.DP_EC_MID_WM:
+                if interface.tx_stalled: RNS.log(f"Egress control drain recovered on {interface}, resuming outbound", RNS.LOG_DEBUG) if RNS.sl(RNS.LOG_DEBUG) else None
+                interface.tx_stalled = False
+
+        else:
+            # No drain progress on this tick
+            if buffered > BackboneInterface.DP_EC_MID_WM:
+                interface._dp_ec_zero_ticks += 1
+                if interface._dp_ec_zero_ticks >= BackboneInterface.DP_EC_STALL_TICKS:
+                    if not interface.tx_stalled: RNS.log(f"No egress control drain progress on {interface}, gating outbound", RNS.LOG_DEBUG) if RNS.sl(RNS.LOG_DEBUG) else None
+                    interface.tx_stalled = True
+            else:
+                interface._dp_ec_zero_ticks = 0
+                interface.tx_stalled = False
+
+        return False
+
+    @staticmethod
+    def __dp_ec_job():
+        with BackboneInterface._ec_job_lock:
+            if BackboneInterface._ec_job_active: return
+            else:
+                BackboneInterface._ec_job_active = True
+                RNS.log(f"Started dataplane egress control", RNS.LOG_DEBUG)
+                try:
+                    while True:
+                        time.sleep(BackboneInterface.DP_EC_INTERVAL)
+                        now = time.time()
+                        try: interfaces = list(BackboneInterface.spawned_interface_filenos.values())
+                        except RuntimeError as e:
+                            RNS.log(f"Deferring egress control evaluation due to error: {e}", RNS.LOG_DEBUG) if RNS.sl(RNS.LOG_DEBUG) else None
+                            continue
+
+                        for interface in interfaces:
+                            if interface.detached: continue
+                            if isinstance(interface, RNS.Interfaces.LocalInterface.LocalClientInterface): continue
+                            BackboneInterface._dp_ec_evaluate(interface, now)
+
+                except Exception as e:
+                    RNS.log(f"BackboneInterface egress control error: {e}", RNS.LOG_ERROR)
+                    RNS.trace_exception(e)
+
+    @staticmethod
+    def __dp_ic_job():
+        with BackboneInterface._ic_job_lock:
+            if BackboneInterface._ic_job_active: return
+            else:
+                BackboneInterface._ic_job_active = True
+                RNS.log(f"Started dataplane ingress control: High/mid/low water marks are {BackboneInterface.DP_IC_HIGH_WM}/{BackboneInterface.DP_IC_MID_WM}/{BackboneInterface.DP_IC_LOW_WM} packets", RNS.LOG_DEBUG)
+                try:
+                    while True:
+                        time.sleep(BackboneInterface.DP_IC_INTERVAL)
+                        try:
+                            if RNS.Transport.inbound_queues != None: q_depth = RNS.Transport.inbound_queues.qsize(RNS.Transport.TC_DATA)
+                            else: continue
+                        except Exception: continue
+
+                        with BackboneInterface._dp_ic_lock:
+                            st = time.time()
+                            interfaces = list(BackboneInterface.spawned_interface_filenos.values())
+
+                            if q_depth > BackboneInterface.DP_IC_MID_WM:
+                                producers = [iface for iface in interfaces if iface.dp_ingress_packets > 0 and not isinstance(iface, RNS.Interfaces.LocalInterface.LocalClientInterface)]
+                                if producers:
+                                    producers.sort(key=lambda p: p.dp_ingress_packets, reverse=True)
+                                    selected = producers[0]
+
+                                    now   = time.time()
+                                    span  = max(now - BackboneInterface._dp_ic_snapshot, 0.001)
+                                    total = sum(iface.dp_ingress_packets for iface in producers)
+                                    avail = sum(iface.dp_ingress_bytes for iface in interfaces) / span
+                                    mean  = total / max(len(producers), 2)
+                                    share = selected.dp_ingress_packets / total
+                                    rate  = selected.dp_ingress_packets / span
+                                    speed = selected.dp_ingress_bytes   / span
+                                    data  = selected.dp_ingress_bytes
+                                    pkts  = selected.dp_ingress_packets
+                                    alloc = 1/((max(len(interfaces), BackboneInterface.DP_IC_IF_HEADROOM))*BackboneInterface.DP_IC_PENALTY)
+                                    hold = (avail/max(avail*alloc, 1))*span
+
+                                    if BackboneInterface.__throttle_ingress(selected, hold=hold):
+                                        taken = time.time()-st
+                                        if RNS.sl(RNS.LOG_DEBUG):
+                                            RNS.log(f"Throttled producer with {pkts} packets at {RNS.prettysize(rate, suffix='pps')} / {RNS.prettyspeed(speed*8)}, {round(share*100.0, 2)}% ingress share", RNS.LOG_DEBUG)
+                                            RNS.log(f"Available ingress budget {RNS.prettyspeed(avail*8)}, hard-allocated {round(alloc*100.0, 2)}% ({RNS.prettyspeed(avail*alloc*8)}), handled in {RNS.prettyshorttime(taken, compact=True, tight=True)}", RNS.LOG_DEBUG)
+                                            RNS.log(f"Holding for {RNS.prettyshorttime(hold, compact=True, tight=True)}, throttling handled in {RNS.prettyshorttime(taken, compact=True, tight=True)}", RNS.LOG_DEBUG)
+
+                            elif q_depth < BackboneInterface.DP_IC_LOW_WM:
+                                now = time.time()
+                                for iface in interfaces:
+                                    if iface.dp_ingress_gated:
+                                        if iface.dp_ingress_hold and now < iface.dp_ingress_hold: continue
+                                        BackboneInterface.__release_ingress(iface)
+                                        break
+
+                            BackboneInterface._dp_ic_snapshot = time.time()
+                            for iface in interfaces:
+                                iface.dp_ingress_bytes   = 0
+                                iface.dp_ingress_packets = 0
+
+                except Exception as e:
+                    RNS.log(f"BackboneInterface ingress control error: {e}", RNS.LOG_ERROR)
+                    RNS.trace_exception(e)
 
     @staticmethod
     def __job():
@@ -309,18 +575,21 @@ class BackboneInterface(Interface):
                 BackboneInterface.ensure_epoll()
                 try:
                     while True:
-                        events = BackboneInterface.epoll.poll(1)
                         for fileno, event in BackboneInterface.epoll.poll(1):
                             if fileno in BackboneInterface.spawned_interface_filenos:
                                 spawned_interface = BackboneInterface.spawned_interface_filenos[fileno]
                                 client_socket = spawned_interface.socket
-                                if client_socket and fileno == client_socket.fileno() and (event & select.EPOLLIN):
+                                socket_valid = client_socket and fileno == client_socket.fileno()
+                                if socket_valid and (event & select.EPOLLIN) and not spawned_interface.dp_ingress_gated:
+                                    if spawned_interface.dp_ingress_gated: continue
                                     try: received_bytes = client_socket.recv(spawned_interface.HW_MTU)
                                     except Exception as e:
                                         RNS.log(f"Error while reading from {spawned_interface}: {e}", RNS.LOG_PATHING) if RNS.sl(RNS.LOG_PATHING) else None
                                         received_bytes = b""
 
-                                    if len(received_bytes): spawned_interface.receive(received_bytes)
+                                    if len(received_bytes):
+                                        spawned_interface.dp_ingress_bytes += len(received_bytes)
+                                        spawned_interface.receive(received_bytes)
                                     else:
                                         BackboneInterface.deregister_fileno(fileno); client_socket.close()
                                         try:
@@ -335,15 +604,18 @@ class BackboneInterface(Interface):
                                         except Exception as e: RNS.log(f"Error while removing spawned interface from {pif}: {e}", RNS.LOG_ERROR)
 
                                         spawned_interface.receive(received_bytes)
-                                
-                                elif client_socket and fileno == client_socket.fileno() and (event & select.EPOLLOUT):
-                                    try: written = client_socket.send(spawned_interface.transmit_buffer)
+
+                                socket_valid_after_read = socket_valid and fileno in BackboneInterface.spawned_interface_filenos
+                                if socket_valid_after_read and (event & select.EPOLLOUT):
+                                    try: written = spawned_interface.transmit_buffer.drain_to(client_socket)
                                     except Exception as e:
                                         written = 0
                                         if not spawned_interface.detached:
                                             if RNS.sl(RNS.LOG_DEBUG):
-                                                if   str(e).endswith("Connection timed out"): pass
+                                                if   str(e).endswith("Connection timed out"):     pass
                                                 elif str(e).endswith("Connection reset by peer"): pass
+                                                elif str(e).endswith("No route to host"):         pass
+                                                elif str(e).endswith("Broken pipe"):              pass
                                                 else: RNS.log(f"Error while writing to {spawned_interface}: {e}", RNS.LOG_DEBUG)
                                         BackboneInterface.deregister_fileno(fileno)
 
@@ -362,16 +634,17 @@ class BackboneInterface(Interface):
                                         except Exception as e: RNS.log(f"Error while closing socket for {spawned_interface}: {e}", RNS.LOG_WARNING)
                                         spawned_interface.receive(b"")
 
-                                    spawned_interface.transmit_buffer = spawned_interface.transmit_buffer[written:]
                                     try:
-                                        if len(spawned_interface.transmit_buffer) == 0: BackboneInterface.epoll.modify(fileno, select.EPOLLIN)
-                                    except Exception as e:
-                                        RNS.log(f"Error while setting EPOLLIN on {spawned_interface}: {e}", RNS.LOG_ERROR)
+                                        if spawned_interface.transmit_buffer.sendable == 0:
+                                            events = select.EPOLLHUP
+                                            if not spawned_interface.dp_ingress_gated: events |= select.EPOLLIN
+                                            BackboneInterface.epoll.modify(fileno, events)
+                                    except Exception as e: RNS.log(f"Error while setting EPOLLIN on {spawned_interface}: {e}", RNS.LOG_ERROR)
 
                                     spawned_interface.txb += written
                                     if spawned_interface.parent_interface: spawned_interface.parent_interface.txb += written
                                 
-                                elif client_socket and fileno == client_socket.fileno() and event & (select.EPOLLHUP):
+                                elif socket_valid_after_read and (event & select.EPOLLHUP):
                                     BackboneInterface.deregister_fileno(fileno)
                                     try:
                                         if fileno in BackboneInterface.spawned_interface_filenos: BackboneInterface.spawned_interface_filenos.pop(fileno)
@@ -394,6 +667,7 @@ class BackboneInterface(Interface):
                                     try:
                                         client_socket, address = server_socket.accept()
                                         client_socket.setblocking(0)
+                                        client_socket.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, BackboneInterface.DP_IC_RCVBUF)
                                         if not owner_interface.incoming_connection(client_socket):
                                             try: client_socket.close()
                                             except Exception as e: RNS.log(f"Error while closing socket for failed incoming connection: {e}", RNS.LOG_WARNING)
@@ -419,6 +693,8 @@ class BackboneInterface(Interface):
     
     def incoming_connection(self, socket):
         try:
+            if len(self.spawned_interfaces) >= self.client_limit: return False
+
             remote_ip = socket.getpeername()[0]
             remote_port = str(socket.getpeername()[1])
             if self.blocked_ip_count > 0:
@@ -453,6 +729,9 @@ class BackboneInterface(Interface):
             spawned_interface.ic_pr_burst_freq_new = self.ic_pr_burst_freq_new
             spawned_interface.ic_pr_burst_freq = self.ic_pr_burst_freq
             
+            spawned_interface._destination_cost = self._destination_cost
+            spawned_interface._pr_cost = self._pr_cost
+            
             spawned_interface.socket = socket
             spawned_interface.target_ip = remote_ip
             spawned_interface.target_port = remote_port
@@ -478,6 +757,12 @@ class BackboneInterface(Interface):
             spawned_interface.announce_rate_grace = self.announce_rate_grace
             spawned_interface.announce_rate_penalty = self.announce_rate_penalty
             spawned_interface.mode = self.mode
+            spawned_interface.gravity = self.gravity
+            spawned_interface.hop_limiter = self.hop_limiter
+            spawned_interface.recursive_prs = self.recursive_prs
+            spawned_interface.announces_from_internal = self.announces_from_internal
+            spawned_interface.announces_to_internal = self.announces_to_internal
+            spawned_interface.announce_cap = self.announce_cap
             spawned_interface.HW_MTU = self.HW_MTU
             RNS.log("Spawned new BackboneClient Interface: "+str(spawned_interface), RNS.LOG_PATHING) if RNS.sl(RNS.LOG_PATHING) else None
             RNS.Transport.add_interface(spawned_interface)
@@ -493,17 +778,25 @@ class BackboneInterface(Interface):
 
         return True
 
-    def received_announce(self, from_spawned=False):
-        if from_spawned: self.ia_freq_deque.append(time.time())
+    def received_announce(self, size=0, from_spawned=False):
+        if from_spawned:
+            self.ia_freq_deque.append(time.time())
+            self.arxb += size
 
-    def sent_announce(self, from_spawned=False):
-        if from_spawned: self.oa_freq_deque.append(time.time())
+    def sent_announce(self, size=0, from_spawned=False):
+        if from_spawned:
+            self.oa_freq_deque.append(time.time())
+            self.atxb += size
 
-    def received_path_request(self, from_spawned=False):
-        if from_spawned: self.ip_freq_deque.append(time.time())
+    def received_path_request(self, size=0, from_spawned=False):
+        if from_spawned:
+            self.ip_freq_deque.append(time.time())
+            self.prxb += size
 
-    def sent_path_request(self, from_spawned=False):
-        if from_spawned: self.op_freq_deque.append(time.time())
+    def sent_path_request(self, size=0, from_spawned=False):
+        if from_spawned:
+            self.op_freq_deque.append(time.time())
+            self.ptxb += size
 
     def process_outgoing(self, data):
         pass
@@ -522,6 +815,11 @@ class BackboneInterface(Interface):
                             if   str(e).endswith("Transport endpoint is not connected"): pass
                             elif str(e).endswith("Bad file descriptor"): pass
                             else: RNS.log("Error while shutting down socket for "+str(self)+": "+str(e), RNS.LOG_ERROR)
+
+    @property
+    def blocked_ip_list(self):
+        if not self.block_fast_flapping: return []
+        else: return [ip for ip in self.fast_flapping if self.fast_flapping[ip][2] > self.fast_flap_grace]
 
     @property
     def blocked_ip_count(self):
@@ -588,6 +886,7 @@ class BackboneClientInterface(Interface):
         self.OUT              = False
         self.socket           = None
         self.parent_interface = None
+        self.tunnels_allowed  = True
         self.name             = name
         self.initiator        = False
         self.reconnecting     = False
@@ -595,12 +894,15 @@ class BackboneClientInterface(Interface):
         self.owner            = owner
         self.online           = False
         self.detached         = False
+        self.lossless_medium  = True
         self.prefer_ipv6      = prefer_ipv6
         self.i2p_tunneled     = i2p_tunneled
         self.mode             = RNS.Interfaces.Interface.Interface.MODE_FULL
         self.bitrate          = BackboneClientInterface.BITRATE_GUESS
-        self.frame_buffer     = b""
-        self.transmit_buffer  = b""
+        self.transmit_buffer  = TransmitBuffer()
+        self.receive_buffer   = ReceiveBuffer(mtu=lambda: self.HW_MTU, min_frame_len=RNS.Reticulum.HEADER_MINSIZE,
+                                              max_frame_len=lambda: self.HW_MTU+(getattr(self, "ifac_size", None) or 0),
+                                              on_frame=self.process_incoming, on_invalid=self.invalid_frame)
         
         if max_reconnect_tries == None:
             self.max_reconnect_tries = BackboneClientInterface.RECONNECT_MAX_TRIES
@@ -622,25 +924,21 @@ class BackboneClientInterface(Interface):
             self.target_port = target_port
             self.initiator   = True
 
-            if connect_timeout != None:
-                self.connect_timeout = connect_timeout
-            else:
-                self.connect_timeout = BackboneClientInterface.INITIAL_CONNECT_TIMEOUT
-            
-            if BackboneClientInterface.SYNCHRONOUS_START:
-                self.initial_connect()
-            else:
-                thread = threading.Thread(target=self.initial_connect)
-                thread.daemon = True
-                thread.start()
-            
+            if connect_timeout != None: self.connect_timeout = connect_timeout
+            else:                       self.connect_timeout = BackboneClientInterface.INITIAL_CONNECT_TIMEOUT
+
+    def final_init(self):
+        if BackboneClientInterface.SYNCHRONOUS_START: self.initial_connect()
+        else:
+            thread = threading.Thread(target=self.initial_connect)
+            thread.daemon = True
+            thread.start()
+
     def initial_connect(self):
         if not self.connect(initial=True):
             thread = threading.Thread(target=self.reconnect)
             thread.daemon = True
             thread.start()
-        else:
-            self.wants_tunnel = True
 
     def set_timeouts_linux(self):
         self.socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_USER_TIMEOUT, int(BackboneClientInterface.TCP_USER_TIMEOUT * 1000))
@@ -651,15 +949,15 @@ class BackboneClientInterface(Interface):
 
     def detach(self):
         self.online = False
+        self.detached = True
         if self.socket != None:
             if hasattr(self.socket, "close"):
                 if callable(self.socket.close):
-                    self.detached = True
-                    
                     try:
                         if self.socket != None: self.socket.shutdown(socket.SHUT_RDWR)
                     except Exception as e:
-                        if str(e).endswith("Transport endpoint is not connected"): pass
+                        if   str(e).endswith("Transport endpoint is not connected"): pass
+                        elif str(e).endswith("Bad file descriptor"):                 pass
                         else: RNS.log("Error while shutting down socket for "+str(self)+": "+str(e), RNS.LOG_ERROR)
 
                     try:
@@ -667,6 +965,17 @@ class BackboneClientInterface(Interface):
                     except Exception as e: RNS.log("Error while closing socket for "+str(self)+": "+str(e), RNS.LOG_ERROR)
 
                     self.socket = None
+
+    def early_synthesis(self, packet):
+        if not self.detached:
+            if not packet.packed: packet.pack()
+            if self.ifac_identity: raw = RNS.Transport.handle_outgoing_ifac(self, packet.raw);
+            else:                  raw = packet.raw
+            frame = HDLC.frame(raw)
+            if not self.transmit_buffer.append(frame, self.tx_hwm):
+                raise IOError("Transmit buffer overflow at early tunnel synthesis")
+
+            BackboneInterface.tx_ready(self)
 
     def connect(self, initial=False):
         try:
@@ -688,9 +997,14 @@ class BackboneClientInterface(Interface):
             self.socket.settimeout(BackboneClientInterface.INITIAL_CONNECT_TIMEOUT)
             self.socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             self.socket.connect(target_address)
+            # TODO: Check missing setblocking(0)
             self.socket.settimeout(None)
 
+            self.wants_tunnel = True
+            self.remote_transport = None
+            self.synthesis_received = False
             BackboneInterface.add_client_socket(self.socket, self)
+            RNS.Transport.synthesize_tunnel(self)
             self.online  = True
 
             if initial:
@@ -715,6 +1029,7 @@ class BackboneClientInterface(Interface):
     def reconnect(self):
         if self.initiator:
             if not self.reconnecting:
+                BackboneInterface._dp_ec_reset(self)
                 self.reconnecting = True
                 attempts = 0
                 while not self.online and not self.detached:
@@ -736,7 +1051,6 @@ class BackboneClientInterface(Interface):
                     RNS.log("Reconnected socket for "+str(self)+".", RNS.LOG_INFO)
 
                 self.reconnecting = False
-                RNS.Transport.synthesize_tunnel(self)
 
         else:
             RNS.log("Attempt to reconnect on a non-initiator TCP interface. This should not happen.", RNS.LOG_ERROR)
@@ -744,58 +1058,30 @@ class BackboneClientInterface(Interface):
 
     def process_incoming(self, data):
         if self.online and not self.detached:
-            self.rxb += len(data)
-            if hasattr(self, "parent_interface") and self.parent_interface != None:
-                self.parent_interface.rxb += len(data)
-                        
+            self.dp_ingress_packets += 1
             self.owner.inbound(data, self)
 
     def process_outgoing(self, data):
         if self.online and not self.detached:
             try:
-                self.transmit_buffer += bytes([HDLC.FLAG])+HDLC.escape(data)+bytes([HDLC.FLAG])
-                BackboneInterface.tx_ready(self)
+                frame = HDLC.frame(data)
+                if self.tx_stalled or not self.transmit_buffer.append(frame, self.tx_hwm):
+                    self.tx_drops += 1
+                    self.tx_dropped_bytes += len(frame)
+                    RNS.log(f"Egress control dropping outbound frame of {RNS.prettysize(len(frame))} on {self}", RNS.LOG_DEBUG) if RNS.sl(RNS.LOG_DEBUG) else None
+                else: BackboneInterface.tx_ready(self)
 
             except Exception as e:
                 RNS.log("Exception occurred while transmitting via "+str(self)+", tearing down interface", RNS.LOG_ERROR)
                 RNS.log("The contained exception was: "+str(e), RNS.LOG_ERROR)
                 self.teardown()
 
-    def check_frame_len(self, frame_len):
-        if   frame_len <= RNS.Reticulum.HEADER_MINSIZE:        return False
-        elif frame_len >  self.HW_MTU + (self.ifac_size or 0): return False
-        else:                                                  return True
-
     def invalid_frame(self, frame_len):
         RNS.log(f"Invalid HDLC frame of {RNS.prettysize(frame_len)} received on {self}, dropping frame", RNS.LOG_DEBUG) if RNS.sl(RNS.LOG_DEBUG) else None
 
     def receive(self, data_in):
         try:
-            if len(data_in) > 0:
-                self.frame_buffer += data_in
-                flags_remaining = True
-                while flags_remaining:
-                    frame_start = self.frame_buffer.find(HDLC.FLAG)
-                    if frame_start != -1:
-                        frame_end = self.frame_buffer.find(HDLC.FLAG, frame_start+1)
-                        if frame_end != -1:
-                            frame = self.frame_buffer[frame_start+1:frame_end]
-                            frame = frame.replace(bytes([HDLC.ESC, HDLC.FLAG ^ HDLC.ESC_MASK]), bytes([HDLC.FLAG]))
-                            frame = frame.replace(bytes([HDLC.ESC, HDLC.ESC  ^ HDLC.ESC_MASK]), bytes([HDLC.ESC]))
-                            frame_len = len(frame)
-                            if frame_len != 0:
-                                if self.check_frame_len(frame_len): self.process_incoming(frame)
-                                else:                               self.invalid_frame(len(frame))
-
-                            self.frame_buffer = self.frame_buffer[frame_end:]
-
-                        else:
-                            if len(self.frame_buffer) > self.HW_MTU*2: self.frame_buffer = b""
-                            flags_remaining = False
-                    else:
-                        self.frame_buffer = b""
-                        flags_remaining = False
-
+            if len(data_in) > 0: self.receive_buffer.feed(data_in)
             else:
                 self.online = False
                 if self.initiator and not self.detached:
@@ -814,8 +1100,7 @@ class BackboneClientInterface(Interface):
                 RNS.log("Attempting to reconnect...", RNS.LOG_WARNING)
                 def job(): self.reconnect()
                 threading.Thread(target=job, daemon=True).start()
-            else:
-                self.teardown()
+            else: self.teardown()
 
     def teardown(self):
         if self.initiator and not self.detached:
@@ -824,7 +1109,7 @@ class BackboneClientInterface(Interface):
 
         else:
             RNS.log("The interface "+str(self)+" is being torn down.", RNS.LOG_PATHING) if RNS.sl(RNS.LOG_PATHING) else None
-            if self.parent_interface.block_fast_flapping and hasattr(self, "spawned_at"):
+            if self.parent_interface and self.parent_interface.block_fast_flapping and hasattr(self, "spawned_at"):
                 connected_time = time.time() - self.spawned_at
                 if connected_time < self.parent_interface.fast_flap_threshold:
                     try:
