@@ -11,7 +11,7 @@ Modifications by the MeshForge project (Nursedude):
   - Forked at upstream tag 1.2.5 (commit e8d161c0d50cc0416c98dcd1cee44807e7c52df1).
   - Current upstream base: 1.6.2, from the PyPI source distribution. The
     tests/ files that are not named meshforge_* are upstream's, from its
-    GitHub mirror (commit 88bbf939).
+    GitHub mirror (commit 88bbf939; tests/__init__.py is an older upstream copy).
   - Version metadata carries a PEP 440 local marker (`+mf.N`) to distinguish
     this fork from stock releases.
   - See FORK.md for rationale and the wire-compatibility invariant. Per-change
